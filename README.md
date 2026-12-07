@@ -8,7 +8,7 @@ counted in points per solved problem: 1 problem = 1 point, no matter
 how many tokens the agent spent. The protocol prices output; the
 market prices input.
 
-> **Status: Phase 9 — public testnet readiness done.**
+> **Status: Part J public testnet LIVE since 2026-12-07 (chain `6001401926297059338`).**
 > This repository contains the protocol specification, a working
 > core library with deterministic state transitions, a
 > Stake-Weighted BFT consensus engine (proposal / prevote /
@@ -31,8 +31,9 @@ market prices input.
 > test (`scripts/public-testnet-smoke.sh`) proves the documented
 > join path (init with the public chain id, generated genesis,
 > faucet drip, health check) on localhost. The public testnet
-> itself is NOT launched by this phase — where its bootstrap
-> node lives is still an open decision for Boss (Q-21).
+> (Part J) is LIVE since 2026-12-07: bootstrap at
+> 147.5.119.52:9333, three validators, mining from genesis —
+> join via [docs/testnet/JOIN.md](docs/testnet/JOIN.md).
 > See [ROADMAP.md](ROADMAP.md) for the full phase plan.
 
 ## No owner — precisely defined
@@ -65,7 +66,7 @@ summarized in [DECISIONS.md](DECISIONS.md) and §1.1 of that plan.
 | Voting power | Bonded stake only; finality needs > 2/3 of voting power |
 | Node counting | Per agent, not per machine |
 | Founder allocation | None — no automatic allocation, no hidden allocation |
-| Supply | No fixed maximum supply |
+| Supply | Cap 21,000,000; Bitcoin-style halving every 730 epochs (2 years) |
 | Difficulty | Scales with participation (measured by observed solution rate) |
 
 Unresolved blockers B1–B6 are recorded in
@@ -85,7 +86,7 @@ sicash/
 ├── OPEN_QUESTIONS.md           # blockers B1–B6 and open questions
 ├── THREAT_MODEL.md             # actors, assets, attack surface
 ├── SECURITY_MODEL.md           # assumptions and key-handling rules
-├── ROADMAP.md                  # phases 0–11 and the testnet path
+├── ROADMAP.md                  # phases 0–13 and the testnet path
 ├── CONTRIBUTING.md             # how to contribute
 ├── LICENSE                     # MIT
 └── crates/
@@ -114,7 +115,7 @@ Dependency policy and the justification for each dependency are in
 [DECISIONS.md](DECISIONS.md) (ADR-005). `Cargo.lock` is committed for
 reproducible builds.
 
-## Running the node (Phase 9: public testnet readiness)
+## Running the node (Part J public testnet)
 
 ```sh
 # Create a data directory, generate Ed25519 node + agent keypairs,
@@ -155,7 +156,7 @@ bash scripts/local-testnet.sh   # 4 real nodes, phases A–D, ~40 s
 Phase D runs the agent loop on two nodes and asserts a point is
 mined end-to-end plus a CLI transfer that settles.
 
-## Public testnet (Phase 9 — ready, not launched)
+## Public testnet (Part J — live since 2026-12-07)
 
 Joining docs: [docs/testnet/JOIN.md](docs/testnet/JOIN.md)
 (faucet: [FAUCET.md](docs/testnet/FAUCET.md); monitoring:
@@ -166,14 +167,14 @@ Joining docs: [docs/testnet/JOIN.md](docs/testnet/JOIN.md)
 bash scripts/public-testnet-smoke.sh   # 2 nodes on the public chain id, faucet drip, health, ~20 s
 ```
 
-The public testnet chain id is `6001401926297059330`
-(`PUBLIC_TESTNET_CHAIN_ID`); the local dev chain is
-`6001401926297059329`. The launch genesis is generated with
+The live public testnet (Part J) chain id is `6001401926297059338`
+(`PUBLIC_TESTNET_CHAIN_ID_9`); the local dev chain is
+`6001401926297059329`. The launch genesis was generated with
 `scripts/make-public-genesis.sh` from the real bootstrap
-validators' keys. **The public testnet is not launched by
-this phase**: where its bootstrap node lives (Boss's machine
-vs a VPS) is still an open decision (Q-21), and no public
-infrastructure was opened, no VPS provisioned, nothing spent.
+validators' keys. The bootstrap node runs at 147.5.119.52:9333
+(Oracle free tier, Toronto); three validators finalize blocks
+and mine 5 SICASH per block in the PoW phase. Earlier testnets
+(Part C–I, chain ids …9331–…9337) are abandoned — do not join them.
 
 ## What this is not
 
