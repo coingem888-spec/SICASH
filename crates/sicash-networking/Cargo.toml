@@ -1,0 +1,20 @@
+[package]
+name = "sicash-networking"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "SICASH P2P networking (Phase 3: TCP transport, wire protocol, discovery)"
+
+[dependencies]
+sicash-core = { path = "../sicash-core" }
+sicash-consensus = { path = "../sicash-consensus" }
+# ed25519-dalek: signing and verifying Hellos (Phase 9, ADR-043).
+# Same version the other crates already use; no new crate enters
+# the lockfile.
+ed25519-dalek = "2"
+# rustls + rcgen: TLS transport encryption (Phase 10, Q-17, ADR-049).
+# rustls with the `ring` backend (pure Rust crypto, no C bindings,
+# ADR-005); rcgen builds the self-signed peer-id-bound certificates.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rcgen = "0.13"

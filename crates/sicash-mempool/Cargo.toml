@@ -1,0 +1,15 @@
+[package]
+name = "sicash-mempool"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "SICASH pending-transaction pool (Phase 6): admission, dedup, ordering, eviction"
+
+[dependencies]
+sicash-core = { path = "../sicash-core" }
+
+[dev-dependencies]
+# Tests only: build signed transactions. The library itself needs
+# no crypto dependency beyond what sicash-core already provides.
+ed25519-dalek = "2"

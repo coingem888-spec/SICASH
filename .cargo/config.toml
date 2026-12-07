@@ -1,0 +1,11 @@
+# Low-RAM build settings for the SICASH development VM.
+#
+# The VM reports ~8 GiB total RAM with ~0.5 GiB free at idle. The host
+# balloon returns memory when the guest allocates, but builds are kept
+# lean anyway: two parallel codegen jobs is the measured-safe setting
+# for this machine (see DECISIONS.md ADR-001).
+#
+# Override locally if your machine has more headroom:
+#   CARGO_BUILD_JOBS=8 cargo build
+[build]
+jobs = 2

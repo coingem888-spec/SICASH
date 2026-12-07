@@ -1,0 +1,161 @@
+# SICASH public testnet launch record — FRESH LAUNCH, 2026-11-30 (Part C, Phase 12 binary).
+# This is a NEW chain, not an update of the 28/11 chain. The 28/11 chain
+# (chain id 6001401926297059330, final height 517,430, state root
+# 3f1adae28d86dd93c78dddda492224c7f307e46f0b1a8ea622811349dbb35945)
+# is ABANDONED — it cannot be upgraded in place (BlockHeader 156→196 bytes)
+# and no state, token, or validator carries over.
+#
+# Launch decisions (Boss, 2026-11-30 18:26): (a) fresh launch, (b) new chain
+# id 6001401926297059331 (suffix 0x03), (c) same host 147.5.119.52, wipe old
+# datadir and redeploy, (d) stop the old bootstrap when the new one is up.
+#
+# Binary: commit 15faeec (Phase 12 852c141 + chain-id constant), release build.
+# Binary SHA256: 4ee8aab6d145bfb269d8224872590b238335456f09735ba5e8f1f43a037e1632
+# cargo test --workspace: 492 passed / 0 failed / 1 ignored.
+#
+# Chain id: 6001401926297059331 (0x5349434153480003, PUBLIC_TESTNET_CHAIN_ID_2).
+# Genesis generated 2026-11-30T11:40:06Z by scripts/make-public-genesis.sh.
+# Genesis params (verified via temp init, Phase 12 decided values):
+#   epoch 1,440 blocks, pool 14,384/epoch, halving 730 epochs,
+#   burn 500/solution, transition H=43,200 / S=100,000, min bond 1,000, cap 100.
+# Genesis check (scripts/phase11-genesis-check.sh with the new launch inputs): PASS.
+#
+# Bootstrap: 147.5.119.52:9333 (Oracle Toronto, sicash-bootstrap, E2.1.Micro).
+# node id: 8fa3274a8d3b8081e266e6e3786c09eef3b53792e499df88ce88d8a3d30a9f98
+# node address: 495eb842b9245a60d23a173ed0231ec7573bf93ab7da729b3a11e905b4747fd2
+# validator pubkey: d0f7343c0fa11bf4acdad75016ef747659f0f0b8d47bb0ab7ec6b5832592f279 (stake 100)
+# agent address: a7bbd0ad29729b5bc50e7749bc5adb269aa09d91835c0f4f961ae5e34668bcaf
+# faucet address: f5bf0501098ac444ff48d77dd284b91b5ffce4e19b06720e0e5cc24cac39fc41 (funded 1,000,000)
+#
+# Verification at launch: bootstrap finalizes alone (height 101 at ~11:41 UTC,
+# state root a0435e35546786b53199fa3f2de70b92fe978d4bbb5b4a70f73a82a5d0fe2d49,
+# healthy: true, peers 0). Status shows epoch 0, pool 14,384, H=43,200,
+# S=100,000, bonded 100, transition pow.
+#
+# TEMPORARY initial validator set: it starts the testnet only.
+# It is NOT a founder set and confers no permanent privilege;
+# any validator may join later by bonding (see docs/testnet/JOIN.md).
+# Testnet tokens are WORTHLESS by design. No real value, no mainnet.
+# This is a public BFT testnet, NOT PoW mining and NOT mainnet.
+# PoW mining is not live (block reward amount/source undecided, no
+# mining-mode state machine).
+#
+# Genesis (the machine-meaningful lines below are the genesis):
+chain_id = 6001401926297059331
+fund 495eb842b9245a60d23a173ed0231ec7573bf93ab7da729b3a11e905b4747fd2 1000000
+validator d0f7343c0fa11bf4acdad75016ef747659f0f0b8d47bb0ab7ec6b5832592f279 100
+fund f5bf0501098ac444ff48d77dd284b91b5ffce4e19b06720e0e5cc24cac39fc41 1000000
+#
+# Verification (steps 7–8, 2026-11-30 ~11:45–11:50 UTC):
+# - Second node on the operator VM joined via the published bootstrap
+#   (147.5.119.52:9333, reached through an SSH tunnel because the VM's
+#   egress proxy intercepts direct TCP to port 9333 and refuses CONNECT
+#   to it; the bootstrap itself speaks valid mutual TLS, verified with
+#   openssl s_client — cert CN sicash-peer-8fa3274a...).
+#   Second node: d9289fae7167d2b415ee24bc3f95b30cd4a9b5ed1ee6424efdc29c58fdd7574c,
+#   address f08b74724c6bcb946636c6399b1eaad81200163b6c14f353cdd07022a3e7a426.
+#   It synced to the same height and state root as the bootstrap
+#   (a0435e35... at the time; both healthy, peers 1).
+# - Faucet drip: 1,000 TEST to the second node (tx 4f544230...),
+#   balance confirmed 1,000.
+# - Bond: the second node bonded 1,000 (minimum bond, tx 852edd29...).
+#   First submission to its own RPC stayed pending: NO mempool gossip
+#   (ADR-036, documented limit, not a bug) — resubmitted to the
+#   proposing node's RPC (bootstrap, via an SSH-forwarded RPC port)
+#   and it applied (balance 0, nonce 1, validator status bonded,
+#   bonded_epoch 1, pubkey 05ed61ee...). Bonded stake total 1,100.
+# - Propose: the second node proposed 358 finalized blocks (first at
+#   height 1,442; last 100 blocks: VM node 94, bootstrap 6 — the
+#   VM node holds 1,000/1,100 stake so it proposes most blocks).
+#
+# Fork at height 1,986 + recovery (2026-11-30 ~11:51–11:55 UTC):
+# - Cause (operator error, not a chain bug): the second node's data
+#   directory was moved from /tmp to durable storage while the node
+#   was still running; on restart it replayed a chain.log missing
+#   block 1,986, so it re-proposed height 1,986 with a new timestamp
+#   (double proposal). The bootstrap had already finalized the first
+#   block 1,986 (hash 145261de...); the second node finalized its own
+#   (hash 4efe384e...). Both had quorum (the second node alone holds
+#   91% stake). The bootstrap stalled at 1,986 rejecting the second
+#   node's blocks (prev-hash mismatch); the second node advanced alone.
+# - Recovery: the bootstrap's original chain.log was preserved as
+#   /home/ubuntu/chain-fork-1986-backup.log; the bootstrap's chain.log
+#   was replaced with the second node's (longer, quorum-finalized)
+#   fork and the bootstrap restarted (replayed 2,196 blocks). The
+#   second node does not re-dial a lost bootstrap peer, so it was
+#   restarted once more to reconnect. Both nodes are now on the same
+#   fork, height 2,496, same state root ebf2b4ab..., peers 1 each,
+#   both healthy and proposing.
+# - Lessons: (1) never move a running node's data directory — stop
+#   it, confirm the process is gone, then move; (2) a validator
+#   holding >2/3 stake finalizes alone, so a restart-behind can fork
+#   the chain — a restarting node should sync before proposing;
+#   (3) a node that loses its only peer does not re-dial its
+#   configured bootstrap (only the bootstrap retries peers.txt);
+#   (4) the second node is now essential to liveness (91% stake) —
+#   if it stops, the bootstrap alone (9%) cannot finalize. Its data
+#   directory is now durable (~/workspace/sicash-vm-join) and it
+#   connects via SSH tunnels (local 19333 -> host 9333, 19443 -> 9443).
+#
+# Monitoring pass 1 (2026-11-30 ~11:50 UTC, before the fork; re-checked
+# after recovery ~11:56 UTC): bootstrap healthy, VM node healthy, same
+# height and state root, peers 1 each, mempool 0, faucet 999,000
+# (genesis 1,000,000, alert threshold 100,000), host disk 12% used,
+# chain.log ~737 KB. No alerts.
+#
+# Restore pass (2026-12-01 ~00:24 +07, after a VM cell replacement):
+# - The Muse VM was replaced (~20:23 +07 Nov 30): the VM second node
+#   and both SSH tunnels died with it. The bootstrap alone (9% stake)
+#   could not reach quorum — chain halted at height 15,785, last block
+#   ~20:16 +07 Nov 30, healthy: false, seconds_since_last_block 14,655.
+#   Halt lasted ~4h. The VM node had advanced alone to 16,430 before
+#   dying (91% stake finalizes alone — same dynamic as the 1,986 fork).
+# - Restore: Part C binary copied back from the host
+#   (/home/ubuntu/sicash-node -> ~/workspace/sicash-partc-binary/sicash-node,
+#   sha256 4ee8aab6... verified against the launch record — the Phase 13
+#   binary (6f1bfcd, 228-byte headers) is NOT compatible with this chain
+#   and must never be run against it). Tunnels re-established (19333 ->
+#   host 9333, 19443 -> host 9443; PIDs 5452/5453, 19443 later restarted
+#   twice after broken-pipe drops — PIDs 8139, 10910). VM node restarted
+#   from the durable datadir (~/workspace/sicash-vm-join); it resumed
+#   its own chain (16,430 -> 16,478 in 25 s) and connected to the
+#   bootstrap on the 5th dial attempt (first 4 failed "bad hello" —
+#   transient, tunnel/listener warm-up; openssl s_client through the
+#   tunnel showed the bootstrap cert fine). The bootstrap then synced
+#   from the VM node's longer chain (15,785 -> 16,569 in ~2 min) with
+#   NO fork and NO chain.log replacement needed — same state root
+#   2e1cb06d... throughout. Both healthy, peers 1 each, finalizing.
+#   Verified ~01:10 +07 Dec 1: VM node 23,774 / bootstrap 23,827, same
+#   root b8f0c7a7..., seconds_since_last_block 0.
+# - Lessons: (5) a VM cell replacement kills the node + tunnels and
+#   halts the chain (~4h this time) — the restore needs the Part C
+#   binary (kept at ~/workspace/sicash-partc-binary/, sha256-verified)
+#   and the tunnels re-established BEFORE starting the node (it dials
+#   the bootstrap at startup); (6) the 19443 RPC tunnel drops
+#   occasionally (broken pipe) while 19333 P2P holds — RPC is
+#   monitoring-only, the chain does not need it; (7) a stalled
+#   bootstrap can sync forward from the VM node's longer chain when
+#   the chains never diverged — the fork-recovery (chain.log
+#   replacement) is only needed when roots differ at the same height.
+#
+# Restore pass 2 (2026-12-01 ~13:54 +07, second VM cell replacement):
+# - The Muse VM was replaced again: VM node + both tunnels died.
+#   Chain halted at height 36,983 (bootstrap), last block ~02:27 +07
+#   Dec 1, healthy: false, seconds_since_last_block 41,167 (~11.4h).
+#   The VM node had advanced alone to 36,985 before dying; same
+#   state root d22cfd30... on both sides — NO fork.
+# - Restore (same procedure as pass 1): Part C binary already in
+#   ~/workspace/sicash-partc-binary/ (sha256 4ee8aab6... re-verified),
+#   tunnels re-established (19333/19443, PIDs 6779/6780), VM node
+#   restarted from ~/workspace/sicash-vm-join. It resumed at 36,985
+#   and connected (peers 1); the bootstrap synced forward to 37,075
+#   in ~30 s, same root, no chain.log replacement. Verified ~13:55:
+#   both height 37,075, same root d22cfd30..., peers 1 each, healthy,
+#   seconds_since_last_block 1.
+# - Note: this is the SECOND cell-replacement halt in ~18h. The
+#   single-VM-node liveness design (91% stake on a cell that gets
+#   replaced) keeps biting — every replacement halts the chain until
+#   someone restores it. A durable fix needs either a second
+#   validator outside the Muse VM or an automatic restore (a cron/
+#   watchdog that re-establishes tunnels + restarts the node after a
+#   replacement) — both are Boss decisions, not taken yet.

@@ -1,0 +1,335 @@
+# SICASH public testnet launch record — FRESH LAUNCH, 2026-12-02 (Part E, ADR-106 binary, MINING LIVE).
+# This is a NEW chain, not an update of the 2026-12-01 chain. The 2026-12-01 chain
+# (chain id 6001401926297059332, final height 732, state root
+# e03c7c12bad1fcee670f0a4f2b54b0e8ebaa0e458cd0c026f86c175f5e20f486)
+# is ABANDONED — it stalled at height 732 by a consensus vote-split
+# livelock (ADR-106) and cannot be upgraded in place (liveness needs
+# ALL validators on the fix), and no state, token, or validator
+# carries over. Its chain.log and genesis are archived on the host
+# at /home/ubuntu/sicash-partd-archive/ (chain.log sha256
+# 7bf1fbd6a0f4556040d3ce58da1962c9e904e4b7baf9bb226e094036a2185ffb);
+# the VM datadir is backed up at ~/workspace/sicash-vm-join-partd.
+#
+# Launch decisions (Boss, 2026-12-02 ~16:24 +07, tapped 'Duyệt launch
+# Part E' on the findings + launch-plan message): fresh launch on the
+# ADR-106 binary with a new chain id 6001401926297059333 (suffix
+# 0x05), same host 147.5.119.52, wipe old datadir and redeploy,
+# mining ENABLED from genesis with PROTOCOL params (S=100,000,
+# H=43,200, epoch 1,440, pool 14,384/day, halving 730 — NOT test
+# params; the transition fires in ~14 days by mining or 30 days by
+# height, whichever first), liveness via the parent-side watchdog
+# cron AFTER the launch (see the restore runbook below; the cron
+# was PAUSED during the launch and is repointed to Part E at
+# handover).
+#
+# Binary: commit cbc0b98 (ADR-106 fix ec84fa7 + investigation
+# findings cb745b3 + chain-id constant 0x05), release build.
+# Binary SHA256: c9f59364cfa8ae859352eb9dc0b83829b9265b7c637e7ab53dad7f8274fa9d1f
+# (verified on the build host, on the durable copy at
+# ~/workspace/sicash-parte-binary/sicash-node, and on the deployed
+# host binary /home/ubuntu/sicash-node — all three identical).
+# cargo test --workspace --release: 586 passed / 0 failed / 1 ignored
+# (585 investigation baseline + 1 new chain-id pinning test
+# public_testnet_chain_id_4_is_the_fresh_launch_id; consensus 97/97
+# completed in-suite this time, no OOM SIGKILL; the single ignored
+# test is the pre-existing sicash-pow full_dataset_miner_hashes).
+#
+# Chain id: 6001401926297059333 (0x5349434153480005, PUBLIC_TESTNET_CHAIN_ID_4).
+# Genesis generated 2026-12-02T09:42:02Z by scripts/make-public-genesis.sh
+# (SICASH_NODE_BIN=~/workspace/sicash-parte-binary/sicash-node).
+# Genesis params (verified via init printout + live status):
+#   epoch 1,440 blocks, pool 14,384/epoch, halving 730 epochs,
+#   burn 500/solution, transition H=43,200 / S=100,000, min bond 1,000, cap 100.
+# Genesis check (scripts/phase11-genesis-check.sh with the new launch
+# inputs): checks 1-3 PASS (address derivation, two generations
+# identical except the timestamp header, generator's own
+# init-validation); check 4 PASS against the raw generated genesis
+# (/tmp/parte-genesis.txt — non-comment lines identical). Run against
+# this prose record, check 4 reports blank lines only: the record's
+# prose sections contain blank lines that `grep -v '^#'` keeps — the
+# same artifact exists in the Part D record (11 blank lines). The
+# genesis itself reproduces exactly.
+#
+# Bootstrap: 147.5.119.52:9333 (Oracle Toronto, sicash-bootstrap, E2.1.Micro).
+# node id: a63bd52de1928a6196ffa2506eed1c40c065f52065e54611725b8c7303473f96
+# node address: d9dc1f055eae3e0362b49fc734b30a1ce4a62807ce3145b7656fbc13df9c10a2
+# validator pubkey: d6c49b7ba9befca3177a41c69ca49922f122aba035145c6402f170b6e1ec0f98 (stake 100)
+# agent address: 0a9e8e228840cf19af7ce48178e1bee653aa8f7a8ff4de8cfcf49159b694a2db
+# faucet address: 4ee10bab050d03e8140b8e48489caa86f039ad3c2af2b7a0679e81728ced44ff (funded 1,000,000)
+#
+# Verification at launch: bootstrap mines and finalizes alone (height 109 at
+# ~89 s uptime, state root 8c1e3c42e272654f058c2e04e59b8739f4929182e205a67bf369e66956b0f352,
+# healthy: true, peers 0). Status shows epoch 0, pool 14,384, H=43,200,
+# S=100,000, bonded 645 = 100 (genesis) + 5 x 109 (mined blocks), mode pow,
+# transition_height none, block_reward 5. The 5/block PoW reward (ADR-089)
+# is crediting as bonded stake live — the reward wiring is proven on a
+# public chain, not just a local testnet.
+# A local dry run BEFORE the host deploy proved the binary + genesis path
+# end to end (throwaway keys, temp datadir): init accepted the genesis,
+# the node finalized alone to height 72 in 45 s, bonded 460 =
+# 100 + 5x72 EXACT, mode pow, block_reward 5.
+#
+# Deploy notes: (1) `init` writes a default config with
+# listen_addr = "127.0.0.1:9333" (loopback) — the public bootstrap
+# must listen on 0.0.0.0:9333, so the config was edited before the
+# (re)start (sed on the host). A future init must repeat this step.
+# (2) The systemd unit's ExecStart was edited to REMOVE `--agent`
+# (sudo sed + daemon-reload): the Part D bootstrap's agent loop spun
+# ~10 failed `task_created`/s (`unknown sender fdeeafd4...`) and grew
+# agent.log to ~162 MB — that defect is NOT carried onto the new
+# chain. Verified: no agent.log exists in the Part E datadir after
+# launch. The agent keypair is still generated by init (harmless).
+# (3) The first start mined no blocks for ~1-2 min at height 0
+# (RandomX init + slow 1-OCPU host), then finalized rapidly at D=1
+# (~1 block/s to height ~100) before the DAA raised difficulty
+# toward the 60 s target. Early blocks are fast by design
+# (genesis D=1, ASERT adjusts).
+#
+# TEMPORARY initial validator set: it starts the testnet only.
+# It is NOT a founder set and confers no permanent privilege;
+# any validator may join later by bonding (see docs/testnet/JOIN.md).
+# Testnet tokens are WORTHLESS by design. No real value, no mainnet.
+# This is a public testnet with PoW mining live from genesis
+# (NOT the BFT-only Part C chain), and NOT mainnet. Q-22 (PoS
+# validator incentive) and the auto-bonded unbonding terms
+# (ASSUMPTION (a)) are NOT decided by this launch.
+#
+# Genesis (the machine-meaningful lines below are the genesis):
+chain_id = 6001401926297059333
+fund d9dc1f055eae3e0362b49fc734b30a1ce4a62807ce3145b7656fbc13df9c10a2 1000000
+validator d6c49b7ba9befca3177a41c69ca49922f122aba035145c6402f170b6e1ec0f98 100
+fund 4ee10bab050d03e8140b8e48489caa86f039ad3c2af2b7a0679e81728ced44ff 1000000
+#
+# Restore runbook (for the parent's watchdog cron — the VM node holds
+# ~55% of stake once bonded, so if it dies the bootstrap alone cannot
+# finalize; the watchdog restores it within minutes):
+# - Part E binary (DO NOT use the Part D binary — different chain,
+#   incompatible chain id; DO NOT use the Part C binary — different
+#   chain, incompatible headers): /home/hatch/workspace/sicash-parte-binary/sicash-node
+#   SHA256: c9f59364cfa8ae859352eb9dc0b83829b9265b7c637e7ab53dad7f8274fa9d1f
+#   (verify with: sha256sum /home/hatch/workspace/sicash-parte-binary/sicash-node)
+# - Tunnels (SSH through the VM's egress proxy; the proxy blocks CONNECT
+#   to port 9333, so the VM node reaches the bootstrap only via tunnel;
+#   tunnels MUST be up BEFORE starting the VM node — it dials the
+#   bootstrap at startup and does not re-dial a lost peer):
+#     ssh -i ~/.ssh/id_ed25519 -o ProxyCommand='nc -X connect -x 198.19.0.1:3128 %h %p' -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -N -L 19333:127.0.0.1:9333 ubuntu@147.5.119.52
+#     ssh -i ~/.ssh/id_ed25519 -o ProxyCommand='nc -X connect -x 198.19.0.1:3128 %h %p' -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -N -L 19443:127.0.0.1:9443 ubuntu@147.5.119.52
+#   (Keepalives are REQUIRED: the RPC tunnel 19443 went stale 6 times
+#   on 2026-12-01 because it is idle between the 5-minute health
+#   checks and the proxy kills idle connections.)
+#   (run each with nohup + & so it survives the shell; verify with
+#   `ss -tlnp | grep -E "19333|19443"` — both must LISTEN.)
+# - VM node datadir: /home/hatch/workspace/sicash-vm-join (fresh for
+#   Part E; the Part D datadir was backed up to
+#   /home/hatch/workspace/sicash-vm-join-partd before the launch).
+#   Config: listen 127.0.0.1:9334, RPC 127.0.0.1:9444,
+#   bootstrap 127.0.0.1:19333 (the tunnel).
+# - Restart the VM node (after the tunnels are up):
+#     nohup /home/hatch/workspace/sicash-parte-binary/sicash-node run --datadir /home/hatch/workspace/sicash-vm-join > /tmp/vm-join-parte.log 2>&1 &
+#   (Mining is ON by default in `run`; do NOT add `--no-mine`. The node
+#   replays its chain.log on restart, then dials the bootstrap.)
+# - Verify the restore (both must agree):
+#     /home/hatch/workspace/sicash-parte-binary/sicash-node health --rpc 127.0.0.1:9444
+#     /home/hatch/workspace/sicash-parte-binary/sicash-node health --rpc 127.0.0.1:19443
+#   Expect: both `healthy: true`, `peers: 1`, same `height` (within a
+#   few blocks — the bootstrap may lag while syncing) and same
+#   `state_root`, `seconds_since_last_block` small (< 120). If the
+#   bootstrap is behind with the SAME root, it is syncing forward —
+#   wait a minute and re-check. If the roots DIFFER at the same
+#   height, STOP: that is a fork — preserve both chain.log files and
+#   report it, do not restart blindly.
+# - STALL SIGNAL (watchdog quirk fixed at launch): use the BOOTSTRAP's
+#   `seconds_since_last_block` (via RPC 19443) as the stall signal,
+#   NOT the VM node's — the VM node's counter resets on restart
+#   (≈ uptime), so the >600 s rule would fire ~10 min after every
+#   restart regardless of chain state.
+# - If the VM node dials fail at first ("bad hello" / TLS timeout):
+#   the tunnel/listener may still be warming up — the node retries;
+#   check the tunnel is LISTENing and the bootstrap cert answers:
+#     echo | timeout 15 openssl s_client -connect 127.0.0.1:19333 -brief
+#   (expect CN = sicash-peer-a63bd52d...). If the tunnel itself is
+#   dead (broken pipe), restart that tunnel process and then restart
+#   the node (it does not re-dial a lost peer).
+# - The bootstrap host is untouched by a VM cell replacement (it runs
+#   on Oracle, systemd sicash-node.service, Restart=always). If the
+#   BOOTSTRAP itself is down, ssh to the host and
+#   `sudo systemctl restart sicash-node.service`, then re-check.
+#   NOTE: the unit's ExecStart has NO `--agent` (see deploy note 2) —
+#   do not re-add it.
+#
+
+## Verification (second node + bond, steps 7-8, 2026-12-02 09:44-09:47 UTC)
+
+# Second node on the Muse VM (Part E binary, fresh datadir
+# ~/workspace/sicash-vm-join; old Part D datadir backed up at
+# ~/workspace/sicash-vm-join-partd, NOT reused):
+#   node id 9135f27ab3554f5f760e249535101e7f5ea3ebdd121e988d0f0d7e8a177a832d
+#   address 780c8b6f0016735478901f3b69da2f224710de53d335ba8d4aedb5329312e6b4
+#   validator pubkey aa098967299d64884a513504aecaaaaa1e5768dafda74fe86703ac72f3f83c71
+#   agent 59404769721000d97e92770d7b82f00251144d8c8b39e08280a3de37e98fba44
+#   listen 127.0.0.1:9334, RPC 127.0.0.1:9444, bootstrap via tunnel 127.0.0.1:19333
+#   Joined and synced to the SAME height + state root as the bootstrap
+#   (height 129, root c313b0db082e7649c894b0d0f99d9d89bf4315241f30b8e335ce0dc68962e9f2,
+#   both healthy, peers 1 each).
+#   Init used the launch genesis (/tmp/parte-genesis.txt) as --genesis — PASS.
+#   Init printed the genesis params: epoch 1440 blocks, pool 14384/epoch,
+#   halving 730 epochs, burn 500/solution, transition H=43200 / S=100000,
+#   min bond 1000, cap 100 — all protocol values, confirmed.
+# Faucet drip: 1,000 TEST from the bootstrap faucet to the VM node address
+#   (tx 1d2243fb79d84a5301dc22ca911d44fb1df7e339b3d3b259ebaf221d9f73ffee,
+#   executed on the host with the bootstrap faucet key; balance confirmed 1,000).
+# Bond: 1,000 bonded by the VM node (tx ce1f975cb268b1faf6f577dcc8ed217231edd086a1c7f942b5e042b500600a03,
+#   submitted to the BOOTSTRAP's RPC via tunnel 19443 — no mempool gossip,
+#   tx must reach the proposing node). Validator status: bonded, bonded_epoch 0,
+#   bonded_stake 1,065 = 1,000 bond + 65 mining rewards (13 blocks x 5).
+#   Bonded total at height 157: 1,885 = 100 genesis + 5x157 + 1,000 bond — EXACT.
+#   Account after bond: balance 0, nonce 1, points 0.
+# Proposed by the VM node: 30 finalized blocks carry its proposer_pubkey
+# (aa098967...) in the VM chain.log headers (counted at ~height 157-189;
+# the VM node mines and proposes finalized PoW blocks).
+# Vote-split fix, live evidence: the chain finalizes steadily past the
+# heights where Part D wedged — heights 109 -> 129 -> 157 -> 189 over
+# ~9 min with no gap over ~22 s at any check, both nodes agreeing on
+# every root; the VM node's log shows 0 "own proposal rejected" lines
+# at check time (the race is won cleanly in the first round almost
+# every round, as in the local fixed testnet). Bootstrap journal
+# counts for the Part E window: see addendum below.
+
+## Monitoring pass 1 (step 9, 2026-12-02 09:50 UTC) — ALL PASS
+
+#   VM node:      height 189, root 68d9942e..., peers 1, mempool 0, healthy: true
+#   Bootstrap:    height 189, root 68d9942e..., peers 1, mempool 0, healthy: true
+#   Same height + same root on both nodes. Faucet balance 999,000
+#   (99.9% of genesis 1,000,000; alert threshold is 10%).
+#   Host disk 12% used (42G free). Host chain.log 88 KB, VM chain.log 89 KB.
+#   Bonded total 2,045 = 100 + 5x189 + 1,000 — EXACT.
+#   seconds_since_last_block 22s at check time: DAA is raising
+#   difficulty from D=1 toward the 60s target (expected, ADR-062);
+#   healthy threshold is >120s without a block.
+
+## Caveats (carried from Part D, still standing)
+
+# - The VM node now holds 1,065/1,885 bonded stake (55%+) and the
+#   bootstrap 100 + mining rewards — the VM node is again essential
+#   for liveness (the bootstrap alone cannot reach quorum). A VM
+#   cell replacement kills the VM node and its tunnels; the chain
+#   halts until the parent's watchdog cron rebuilds them (see the
+#   restore runbook above). This is the same fragility as Part D.
+# - No mempool gossip (ADR-036): external tx must be submitted to
+#   the RPC of the node that is proposing (the bootstrap's RPC via
+#   tunnel 19443, or the VM node's own RPC 9444 when it proposes).
+# - A node that loses its only peer does not re-dial — restart is
+#   the reconnect path.
+# - The log line "own proposal rejected: timestamp ... not after
+#   the median-time-past" is benign noise (whole-second timestamps
+#   vs a fast chain).
+# - The ADR-106 fix does NOT change the wire format, vote rules, or
+#   the outsider-miner rule — but liveness needs ALL validators on
+#   the fix, which is why it landed with this fresh launch, never
+#   by upgrade. The honest gap from the investigation stands:
+#   prevote/precommit votes are logged nowhere, so the vote-split
+#   itself is inferred from proposal collisions + quorum arithmetic,
+#   not observed directly in votes.
+
+## What is still open (NOT done by this launch)
+
+# - E: independent review — the main gate before any mainnet talk.
+# - Q-22: PoS validator incentive after transition (no PoS block
+#   reward defined yet) — needs a Boss decision.
+# - Q-09 D1–D5, finality delay A vs B, Q-19 node integration,
+#   next_validators_hash landing, bridge fee/funding/FraudEvidence/
+#   halt/slashing decisions, ADR-094 height-0 stall, D=1 floor,
+#   DAA fallback trigger, RandomX seed epoch 2,048 PROVISIONAL,
+#   exact-division target, cap persistence, auto-bonded unbonding
+#   terms — all still open, none decided by this launch.
+# - The live chain is a BFT/PoW PUBLIC TESTNET, not mainnet.
+#   Testnet tokens are worthless by design.
+
+# ---- End of record ----
+
+## Addendum — vote-split fix, live evidence (2026-12-02 ~09:55 UTC)
+
+# Bootstrap journal, Part E window (since service start 09:42 UTC):
+#   0x "own proposal rejected: a different proposal ..."
+#   0x "own proposal rejected" (any variant)
+# VM node log: 0x "own proposal rejected", 0x "rejected proposal
+# from peer"; 30 finalized blocks carry the VM proposer's pubkey
+# (aa098967...) in the VM chain.log headers.
+# The all-time unit-journal count of "own proposal rejected" is
+# 57,752 — that journal spans the Part D service as well (15 h
+# stalled at height 732); it is NOT a Part E figure. The Part E
+# window is 0 in both variants: the proposal race is being won
+# cleanly in the first round, as in the local fixed testnet
+# (ADR-106).
+
+## Addendum 2 — VOTE-SPLIT RECURRENCE at height 190 (2026-12-02 ~09:51 UTC)
+
+# The chain wedged at height 190 after finalizing height 189 at
+# 09:51:17 UTC (hash 58e8b751..., root 7ab1b02b...). Both nodes agree
+# on height 190 / root 7ab1b02b..., peers 1, no fork — but no block
+# finalizes. At 09:57:32 UTC the gap was 376 s (healthy: false on
+# both nodes); bonded total 2,050 = 100 + 5x190 + 1,000 EXACT.
+# This is a NEW finding, recorded here because it bears directly
+# on the ADR-106 fix this launch was built on: the fix passed the
+# local 2-node testnet (height 262, 0 stalls >60 s, SAME 51/49
+# stake split 2,425/2,335) but does NOT hold live under real
+# latency (SSH tunnel + internet vs localhost).
+#
+# Signature (both nodes, same pattern as the Part D stall):
+# - VM log: "mining job: retiring stale solved job 70-75, 79 at
+#   height 190 (miner idle Some(30.03s), block never finalized)"
+#   — the ADR-095 30 s re-prepare timer WORKS, miners are NOT
+#   deadlocked; they solve, propose, get rejected, retire, repeat.
+# - VM log: "own proposal rejected: a different proposal
+#   (b8a74976... / e77ba8f5... / ba2b50b2...) was already accepted
+#   for this round" — every proposal rejected, first-seen-wins.
+# - Bootstrap journal 09:53-09:56: 11x "own proposal rejected:
+#   a different proposal ... was already accepted for this round"
+#   (distinct hashes 23ba84d1, c566137e, 347cc2e6, e20e2468,
+#   63407708, aa6ecc9a), plus "rejected proposal from
+#   peer=9135f27a height=190 round=163 ... (b8a74976...) was
+#   already accepted for this round".
+# - Round 163 at 09:56:30 is consistent with 2 s rounds advancing
+#   normally from height start (~09:51) — the rounds are NOT
+#   stuck; the SPLIT repeats every mining cycle (~30 s per
+#   solution per node). Each node accepts its own proposal first
+#   (or a different one) and neither reaches quorum (2,050
+#   bonded, quorum ~1,367; VM ~1,230 / bootstrap ~820).
+# - The honest gap from the investigation stands: prevote/
+#   precommit votes are logged nowhere, so the split is inferred
+#   from proposal collisions + quorum arithmetic, not observed
+#   directly in votes. A follow-up investigation needs vote
+#   logging (or a longer proposal delay) to decide between: (i)
+#   the [0,1000 ms) delay race losing repeatedly under live
+#   gossip latency, (ii) phase-locked mining cycles (both miners
+#   re-prepare on the same 30 s retire cadence and solve within
+#   latency of each other every cycle), (iii) a subtler
+#   round/delay interaction.
+# - Immediate handling: the re-enabled watchdog fires on the
+#   >600 s rule (bootstrap counter) and restarts the VM node —
+#   each restart is a fresh race, unlike Part D where restarts
+#   failed identically (no gossip fix, no delay). Whether a
+#   restart unblocks the ADR-106 chain is the first evidence the
+#   parent needs after handover. Do NOT treat a restart as a
+#   fix for the underlying race; do NOT relaunch a new chain
+#   (Part F) on this evidence alone — investigate first, as
+#   Boss chose for Part D (option B).
+#
+# UPDATE 10:04 UTC — the watchdog DID restart the VM node
+# (~10:02:43, new pid, uptime 95 s at 10:04:18) and it did NOT
+# unblock the chain. Height still 190, same root, bootstrap
+# seconds_since_last_block 783 s (healthy: false — the true
+# stall signal; the VM node's healthy: true is the counter-
+# reset quirk, its counter 94 s ≈ uptime). New log lines show
+# the split continuing in NEW rounds after the restart:
+# round=356 (rejected peer proposal, already-accepted b268a136),
+# round=379 and round=385 (rejected peer proposals,
+# already-accepted ff5d3360), plus own-proposal rejections
+# (bb27187d, dd7788f4). Rounds advance ~2 s each (163 at 09:56
+# -> 385 at ~10:04 — CONFIRMED normal), so the wedge is NOT a
+# stuck round: it is a repeated per-cycle split that survives
+# restarts. The watchdog will keep restarting the VM node every
+# ~5 min while the bootstrap gap stays >600 s (each restart a
+# fresh race); a restart MAY eventually win a race by chance,
+# but that is not a fix. The next step is a dedicated
+# investigation (vote logging first), not another launch.

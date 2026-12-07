@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/sicash-bridge",
+    "crates/sicash-core",
+    "crates/sicash-consensus",
+    "crates/sicash-economics",
+    "crates/sicash-mempool",
+    "crates/sicash-modules",
+    "crates/sicash-networking",
+    "crates/sicash-node",
+    "crates/sicash-pow",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.100.0"
+
+# Phase 0: no profile tuning beyond keeping debug builds lean.
+# See .cargo/config.toml for the low-RAM build settings.
+[profile.dev]
+debug = false

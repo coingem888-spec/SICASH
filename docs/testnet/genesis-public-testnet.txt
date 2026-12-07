@@ -1,0 +1,53 @@
+# SICASH public testnet genesis — TEMPLATE (Phase 9).
+#
+# This file is NOT the launch genesis. The real genesis is
+# produced at launch from the actual bootstrap validators'
+# public keys, with:
+#   scripts/make-public-genesis.sh \
+#     --validator <pubkey-hex>:<stake> [--validator ...] \
+#     --faucet <faucet-address-hex> [--faucet-fund <amount>]
+#
+# That script writes a file in this same format and validates
+# it (a temporary `sicash-node init` must accept it). This
+# template documents the format and the launch parameters so
+# anyone can check the real genesis file against it.
+#
+# Rules (ADR-047, PROTOCOL_SPEC.md §15):
+# - chain_id is the public-testnet id 6001401926297059333
+#   (0x5349434153480005). It MUST differ from the local dev
+#   chain (6001401926297059329, suffix 0x01): signatures are
+#   chain-bound, so a transaction signed for one testnet never
+#   verifies on the other.
+# - Every `validator` line bonds stake from that validator's
+#   own funded account: the account MUST have a `fund` line
+#   for at least the stake, or the genesis does not build.
+# - The initial validator set is TEMPORARY and labelled as
+#   such: it exists only to start the testnet. It is NOT a
+#   founder set and confers no permanent privilege — any
+#   validator may join later by bonding (see JOIN.md), and
+#   the fair-launch bootstrap (B1) must still be solved
+#   before mainnet.
+# - The `fund` line for the faucet address funds the faucet
+#   account (an ordinary account, no privilege). When it runs
+#   out, the faucet stops until a new testnet genesis.
+# - Testnet tokens are WORTHLESS by design. No real value,
+#   no mainnet issuance, no founder allocation anywhere.
+#
+# Example lines (commented out — replace with real keys):
+#
+# chain_id = 6001401926297059333
+# fund <validator-0-address-hex> 1000000
+# validator <validator-0-pubkey-hex> 100
+# fund <validator-1-address-hex> 1000000
+# validator <validator-1-pubkey-hex> 100
+# fund <validator-2-address-hex> 1000000
+# validator <validator-2-pubkey-hex> 100
+# fund <validator-3-address-hex> 1000000
+# validator <validator-3-pubkey-hex> 100
+# fund <faucet-address-hex> 1000000
+#
+# Address = SHA-256(b"sicash-address-v1" || pubkey), lowercase
+# hex (ADR-006). `sicash-node init` prints the address for a
+# freshly generated key; the generator script computes
+# addresses from pubkeys with Python's hashlib.
+chain_id = 6001401926297059333

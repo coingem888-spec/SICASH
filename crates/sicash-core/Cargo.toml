@@ -1,0 +1,17 @@
+[package]
+name = "sicash-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "SICASH canonical types, deterministic encoding, hashing, and state machine"
+
+[dependencies]
+# SHA-256 only, plus Ed25519 (Phase 1: transaction signatures are
+# verified in the core). Canonical encoding is hand-rolled (see
+# ADR-004) so the core has exactly two external dependencies.
+sha2 = "0.10"
+# Ed25519 signature verification for signed transactions (ADR-008).
+# Pure Rust; same version the node crate already uses, so no new
+# crates enter the lockfile.
+ed25519-dalek = "2"

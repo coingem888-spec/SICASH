@@ -1,0 +1,32 @@
+SICASH reproducible build manifest (Phase 11, item 8)
+=====================================================
+result: REPRODUCIBLE (byte-identical)
+date (UTC): 2026-11-28T15:49:27Z
+repo: /home/hatch/workspace/sicash
+commit: 2741298dac87dcca46cbab42891d6004709ab2a4
+tree state: clean (tracked files); untracked files present
+untracked files:
+?? docs/phase11/
+?? scripts/phase11-genesis-check.sh
+?? scripts/reproducible-build.sh
+Cargo.lock sha256: 85643d935ef96032b7fc1740a68749e33b9146bf74127d12aa23b3144cda3bcc
+rustc: rustc 1.100.0 (0ef1bc386 2026-11-09)
+cargo: cargo 1.100.0 (3acc79c0c 2026-11-05)
+SOURCE_DATE_EPOCH: 1795877978
+profile: dev (debug = false, per workspace Cargo.toml)
+commands (run twice, each from a clean dedicated target dir):
+  rm -rf $CARGO_TARGET_DIR
+  CARGO_TARGET_DIR=/tmp/sicash-repro-target cargo --locked build -p sicash-node
+target dir: /tmp/sicash-repro-target
+binary 1: sicash-node.build1  size=9866968  sha256=b7e5e62cc62b5dbd8b586707fb9e280c4def4a11cb87c0b9e24360a5303007f2
+binary 2: sicash-node.build2  size=9866968  sha256=b7e5e62cc62b5dbd8b586707fb9e280c4def4a11cb87c0b9e24360a5303007f2
+binary --version output: sicash-node 0.1.0
+open / not claimed:
+  - Builds from a DIFFERENT checkout path are not claimed
+    byte-identical: rustc embeds the crate root path in panic
+    locations, so a different absolute source path changes bytes.
+    Same-path rebuilds (this script's claim) are unaffected.
+  - A different toolchain version or a changed Cargo.lock is a
+    different build input and is expected to change the hash.
+  - The release profile was not checked; the debug profile is the
+    artifact actually deployed to the testnet.

@@ -1,0 +1,19 @@
+[package]
+name = "sicash-pow"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "SICASH RandomX proof-of-work: seed-epoch mining and verification (ADR-061)"
+
+[dependencies]
+# Rust bindings to the C++ RandomX library (tari-project/randomx-rs).
+# The crate vendors the RandomX C++ source and builds it with cmake
+# in its build script: this VM needs cmake + a C++ toolchain, both
+# present (cmake 3.28.3, g++ 13.3.0). No SHA-256d, no ChainLat:
+# RandomX is the PoW (ADR-061).
+randomx-rs = "1.6"
+# Seed-epoch derivation only (SHA-256 of domain || epoch). Same
+# version sicash-core already uses, so no new crate enters the
+# lockfile beyond randomx-rs and its own deps.
+sha2 = "0.10"

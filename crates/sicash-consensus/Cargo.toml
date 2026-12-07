@@ -1,0 +1,17 @@
+[package]
+name = "sicash-consensus"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "SICASH Stake-Weighted BFT engine (Phase 2: proposal/vote/finality/slashing) and deterministic local simulation harness"
+
+[dependencies]
+sicash-core = { path = "../sicash-core" }
+# Phase 13: the engine verifies PoW proposals with the light
+# RandomX verifier (`PowVerifier::for_height`, contract §5).
+sicash-pow = { path = "../sicash-pow" }
+# Same version the core and node crates already use (ADR-005): vote
+# signing in this crate and key handling in the simulation harness
+# need real Ed25519 keys. No new crate enters the lockfile.
+ed25519-dalek = "2"

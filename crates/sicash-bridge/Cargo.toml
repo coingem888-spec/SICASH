@@ -1,0 +1,20 @@
+[package]
+name = "sicash-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "SICASH cross-chain bridge prototype (Phase 8): lock/mint, burn/release, finality-gated relay, supply reconciliation — simulation/testnet only, no real value"
+
+[dependencies]
+# The orchestrator consumes the real state machine (lock/mint/
+# burn/release transitions, Merkle proofs) and the real finality
+# proof verifier from the consensus crate, so the properties it
+# demonstrates are the protocol's properties. No other
+# dependency: std only (ADR-005), plus ed25519-dalek for the
+# simulated chains' validator/relayer keys (same version the
+# rest of the workspace already uses — no new crate enters the
+# lockfile).
+sicash-core = { path = "../sicash-core" }
+sicash-consensus = { path = "../sicash-consensus" }
+ed25519-dalek = "2"

@@ -1,0 +1,18 @@
+[package]
+name = "sicash-economics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "SICASH mining, burn, and reward simulation (Phase 5; simulation only, no issuance)"
+
+[dependencies]
+# The simulator consumes the real difficulty rule from the core
+# (adjust_target over the real 256-bit target) so the dynamics it
+# validates are the dynamics the protocol implements. No other
+# dependency: std only (ADR-005).
+sicash-core = { path = "../sicash-core" }
+
+[[bin]]
+name = "economics-report"
+path = "src/bin/economics-report.rs"

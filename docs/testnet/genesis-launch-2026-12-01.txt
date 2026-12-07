@@ -1,0 +1,309 @@
+# SICASH public testnet launch record — FRESH LAUNCH, 2026-12-01 (Part D, Phase 13 binary, MINING LIVE).
+# This is a NEW chain, not an update of the 2026-11-30 chain. The 2026-11-30 chain
+# (chain id 6001401926297059331, final height 44,422, state root
+# 9235c5a74974353a581788faebc050eb340b9b4fe2a33a6275c937a9449ac0ba)
+# is ABANDONED — it cannot be upgraded in place (BlockHeader 196→228 bytes
+# with `proposer_pubkey`, ADR-091; the mining-mode state machine is new)
+# and no state, token, or validator carries over. Its chain.log and
+# genesis are archived on the host at /home/ubuntu/sicash-partc-archive/.
+#
+# Launch decisions (Boss, 2026-12-01 16:21, solution choice delegated to
+# the parent): (a) fresh launch, (b) new chain id 6001401926297059332
+# (suffix 0x04), (c) same host 147.5.119.52, wipe old datadir and
+# redeploy, (d) stop the old bootstrap when the new one is up,
+# (e) mining ENABLED from genesis with PROTOCOL params (S=100,000,
+# H=43,200, epoch 1,440, pool 14,384/day, halving 730 — NOT test
+# params; the transition fires in ~14 days by mining or 30 days by
+# height, whichever first), (f) liveness via a parent-side watchdog
+# cron AFTER the launch (see the restore runbook below).
+#
+# Binary: commit 4d4ce2d (Phase 13 6f1bfcd + chain-id constant 0x04),
+# release build.
+# Binary SHA256: ef587028831e9439529753979554f825eef9f26267edca411a8bcb8102251446
+# cargo test --workspace --release: 526 passed / 0 failed / 1 ignored
+# (525 baseline + 1 new chain-id pinning test; the run also fixed a
+# flaky networking test — plaintext_connection_to_tls_node_is_rejected
+# asserted the peer immediately after the dial, but the listener's
+# accept loop registers it on its own thread and lags under load;
+# it now polls up to 5 s for the registration. The assertion itself
+# is unchanged.)
+#
+# Chain id: 6001401926297059332 (0x5349434153480004, PUBLIC_TESTNET_CHAIN_ID_3).
+# Genesis generated 2026-12-01T10:14:01Z by scripts/make-public-genesis.sh.
+# Genesis params (verified via temp init, Phase 12/13 decided values):
+#   epoch 1,440 blocks, pool 14,384/epoch, halving 730 epochs,
+#   burn 500/solution, transition H=43,200 / S=100,000, min bond 1,000, cap 100.
+# Genesis check (scripts/phase11-genesis-check.sh with the new launch inputs): PASS.
+#
+# Bootstrap: 147.5.119.52:9333 (Oracle Toronto, sicash-bootstrap, E2.1.Micro).
+# node id: e88c3715370034dbdccfd6effd270e29653ce04963def194952f5e999c8a9b3f
+# node address: 529228b3866afde0801eb411c12ae691c4cff04227bf209da2fe63b873932de3
+# validator pubkey: f008cddd2871e3fa1eb66228fb455945f2d0d2715f0e5a9cc104be110b7881b8 (stake 100)
+# agent address: fdeeafd44569db793d372a0594144cd1e833abe402c608241c72c2ca9f5759f0
+# faucet address: f02406c7efa5818a1263095b558c612e36f65f7449ee9e84ad08c136167944f4 (funded 1,000,000)
+#
+# Verification at launch: bootstrap mines and finalizes alone (height 123 at
+# ~10:16 UTC, state root 11a7c197da08c2d698601ecb74441aca2de4844064dfce01927ac7e4ce39750e,
+# healthy: true, peers 0). Status shows epoch 0, pool 14,384, H=43,200,
+# S=100,000, bonded 715 = 100 (genesis) + 5 x 123 (mined blocks), mode pow,
+# transition_height none, block_reward 5. The 5/block PoW reward (ADR-089)
+# is crediting as bonded stake live — the reward wiring is proven on a
+# public chain, not just a local testnet.
+#
+# Deploy notes: (1) `init` writes a default config with
+# listen_addr = "127.0.0.1:9333" (loopback) — the public bootstrap
+# must listen on 0.0.0.0:9333, so the config was edited before the
+# (re)start (sed on the host). A future init must repeat this step.
+# (2) The first start mined no blocks for ~2 min at height 0 (RandomX
+# init + slow 1-OCPU host), then finalized rapidly at D=1 (~1 block/s
+# to height 116) before the DAA raised difficulty toward the 60 s
+# target (116 -> 123 in ~30 s). Early blocks are fast by design
+# (genesis D=1, ASERT adjusts).
+#
+# TEMPORARY initial validator set: it starts the testnet only.
+# It is NOT a founder set and confers no permanent privilege;
+# any validator may join later by bonding (see docs/testnet/JOIN.md).
+# Testnet tokens are WORTHLESS by design. No real value, no mainnet.
+# This is a public testnet with PoW mining live from genesis
+# (NOT the BFT-only Part C chain), and NOT mainnet. Q-22 (PoS
+# validator incentive) and the auto-bonded unbonding terms
+# (ASSUMPTION (a)) are NOT decided by this launch.
+#
+# Genesis (the machine-meaningful lines below are the genesis):
+chain_id = 6001401926297059332
+fund 529228b3866afde0801eb411c12ae691c4cff04227bf209da2fe63b873932de3 1000000
+validator f008cddd2871e3fa1eb66228fb455945f2d0d2715f0e5a9cc104be110b7881b8 100
+fund f02406c7efa5818a1263095b558c612e36f65f7449ee9e84ad08c136167944f4 1000000
+#
+# Restore runbook (for the parent's watchdog cron — the VM node holds
+# ~91% of stake once bonded, so if it dies the bootstrap alone cannot
+# finalize; the watchdog restores it within minutes):
+# - Part D binary (DO NOT use the Part C binary — different chain,
+#   incompatible headers): /home/hatch/workspace/sicash-partd-binary/sicash-node
+#   SHA256: ef587028831e9439529753979554f825eef9f26267edca411a8bcb8102251446
+#   (verify with: sha256sum /home/hatch/workspace/sicash-partd-binary/sicash-node)
+# - Tunnels (SSH through the VM's egress proxy; the proxy blocks CONNECT
+#   to port 9333, so the VM node reaches the bootstrap only via tunnel;
+#   tunnels MUST be up BEFORE starting the VM node — it dials the
+#   bootstrap at startup and does not re-dial a lost peer):
+#     ssh -i ~/.ssh/id_ed25519 -o ProxyCommand='nc -X connect -x 198.19.0.1:3128 %h %p' -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -N -L 19333:127.0.0.1:9333 ubuntu@147.5.119.52
+#     ssh -i ~/.ssh/id_ed25519 -o ProxyCommand='nc -X connect -x 198.19.0.1:3128 %h %p' -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -N -L 19443:127.0.0.1:9443 ubuntu@147.5.119.52
+#   (Keepalives added 2026-12-01 18:55 +07, Boss approved: the RPC tunnel
+#   19443 went stale 6 times that day because it is idle between the
+#   5-minute health checks and the proxy kills idle connections.)
+#   (run each with nohup + & so it survives the shell; verify with
+#   `ss -tlnp | grep -E "19333|19443"` — both must LISTEN.)
+# - VM node datadir: /home/hatch/workspace/sicash-vm-join (fresh for
+#   Part D; the Part C datadir was backed up to
+#   /home/hatch/workspace/sicash-vm-join-partc before the launch).
+#   Config: listen 127.0.0.1:9334, RPC 127.0.0.1:9444,
+#   bootstrap 127.0.0.1:19333 (the tunnel).
+# - Restart the VM node (after the tunnels are up):
+#     nohup /home/hatch/workspace/sicash-partd-binary/sicash-node run --datadir /home/hatch/workspace/sicash-vm-join > /tmp/vm-join-partd.log 2>&1 &
+#   (Mining is ON by default in `run`; do NOT add --no-mine. The node
+#   replays its chain.log on restart, then dials the bootstrap.)
+# - Verify the restore (both must agree):
+#     /home/hatch/workspace/sicash-partd-binary/sicash-node health --rpc 127.0.0.1:9444
+#     /home/hatch/workspace/sicash-partd-binary/sicash-node health --rpc 127.0.0.1:19443
+#   Expect: both `healthy: true`, `peers: 1`, same `height` (within a
+#   few blocks — the bootstrap may lag while syncing) and same
+#   `state_root`, `seconds_since_last_block` small (< 120). If the
+#   bootstrap is behind with the SAME root, it is syncing forward —
+#   wait a minute and re-check. If the roots DIFFER at the same
+#   height, STOP: that is a fork — preserve both chain.log files and
+#   report it, do not restart blindly.
+# - If the VM node dials fail at first ("bad hello" / TLS timeout):
+#   the tunnel/listener may still be warming up — the node retries;
+#   the Part C restore connected on the 5th attempt. Check the tunnel
+#   is LISTENing and the bootstrap cert answers:
+#     echo | timeout 15 openssl s_client -connect 127.0.0.1:19333 -brief
+#   (expect CN = sicash-peer-e88c3715...). If the tunnel itself is
+#   dead (broken pipe), restart that tunnel process and then restart
+#   the node (it does not re-dial a lost peer).
+# - The bootstrap host is untouched by a VM cell replacement (it runs
+#   on Oracle, systemd sicash-node.service, Restart=always). If the
+#   BOOTSTRAP itself is down, ssh to the host and
+#   `sudo systemctl restart sicash-node.service`, then re-check.
+#
+
+## Verification (second node + bond, steps 7-8, 2026-12-01 10:19-10:21 UTC+7)
+
+# Second node on the Muse VM (Part D binary, fresh datadir
+# ~/workspace/sicash-vm-join; old Part C datadir backed up at
+# ~/workspace/sicash-vm-join-partc, NOT reused):
+#   node id 0e79429dc50ad1c368bf0e6e0b57b4aa57f997716cf4bc70e4785652434611d3
+#   address 3df25131f05528041042dcb2acb9498f219f2b43393f604eb6fd4150c1e192b7
+#   validator pubkey 39aae2833ae878f11d2947c31d7edd659663f5d6cf0753e7221d8bdcf11248d7
+#   agent cd37997abc6325e22d7c959b649244661399c82f282c2f5a515cc0cbe6636527
+#   listen 127.0.0.1:9334, RPC 127.0.0.1:9444, bootstrap via tunnel 127.0.0.1:19333
+#   Joined and synced to the SAME height + state root as the bootstrap
+#   (height 149, root 3f75dc55..., both healthy, peers 1 each).
+#   Init used the launch record itself as --genesis (the JOIN.md path) — PASS.
+# Faucet drip: 1,000 TEST from the bootstrap faucet to the VM node address
+#   (tx 50c5355e495f4eacda3914ba6614e6247f7c8f0748e5006736b6ae02fa07fdf2,
+#   executed on the host with the bootstrap faucet key; balance confirmed 1,000).
+# Bond: 1,000 bonded by the VM node (tx 8a906faeff0f45c2b723b9b2d7c2d24cb9a0e96d6fbb0f6a1d83baabbf6371d8,
+#   submitted to the BOOTSTRAP's RPC via tunnel 19443 — no mempool gossip,
+#   tx must reach the proposing node). Validator status: bonded, bonded_epoch 0,
+#   bonded_stake 1,065 = 1,000 bond + 65 mining rewards (13 blocks x 5).
+#   Bonded total at height 164: 1,920 = 100 genesis + 5x164 + 1,000 bond — EXACT.
+#   Account after bond: balance 0, nonce 1, points 0.
+# Proposed by the VM node: 15 finalized blocks carry its proposer_pubkey
+#   in the chain.log headers (first height 144, last height 165 at check time;
+#   bootstrap proposed 151). The VM node mines and proposes finalized PoW blocks.
+
+## Monitoring pass 1 (step 9, 2026-12-01 10:22 UTC+7) — ALL PASS
+
+#   VM node:      height 166, root 0646ae1c..., peers 1, mempool 0, healthy: true
+#   Bootstrap:    height 166, root 0646ae1c..., peers 1, mempool 0, healthy: true
+#   Same height + same root on both nodes. Faucet balance 999,000
+#   (99.9% of genesis 1,000,000; alert threshold is 10%).
+#   Host disk 12% used (43G free). Host chain.log 72 KB.
+#   seconds_since_last_block 26-27s at check time: DAA is raising
+#   difficulty from D=1 toward the 60s target (expected, ADR-062);
+#   healthy threshold is >120s without a block.
+
+## Caveats (carried from Part C, still standing)
+
+# - The VM node now holds 1,065/1,920 bonded stake (55%) and the
+#   bootstrap 100 + mining rewards — the VM node is again essential
+#   for liveness (the bootstrap alone cannot reach quorum). A VM
+#   cell replacement kills the VM node and its tunnels; the chain
+#   halts until the parent's watchdog cron rebuilds them (see the
+#   restore runbook above). This is the same fragility as Part C.
+# - No mempool gossip (ADR-036): external tx must be submitted to
+#   the RPC of the node that is proposing (the bootstrap's RPC via
+#   tunnel 19443, or the VM node's own RPC 9444 when it proposes).
+# - A node that loses its only peer does not re-dial — restart is
+#   the reconnect path.
+# - The log line "own proposal rejected: timestamp ... not after
+#   the median-time-past" is benign noise (whole-second timestamps
+#   vs a fast chain).
+
+## What is still open (NOT done by this launch)
+
+# - D: small work — G4 fork tooling (export-state / fork-genesis /
+#   verify), G1-G3 diagnosability (chain_id in signed Hello,
+#   rejection reasons in logs), Q-09 (Tier 1 contribution
+#   definition), Q-19 gate items, Q-15 finality delay, bucket
+#   pruning (Q-16(b) point buckets), bridge follow-ups + relayer
+#   incentives (B6).
+# - E: independent review — the main gate before any mainnet talk.
+# - Q-22: PoS validator incentive after transition (no PoS block
+#   reward defined yet) — needs a Boss decision.
+# - The live chain is a BFT/PoW PUBLIC TESTNET, not mainnet.
+#   Testnet tokens are worthless by design.
+
+# ---- End of record ----
+
+## Addendum — 4.5-minute stall at height 166-167 (2026-12-01 10:21-10:25 UTC+7)
+
+# After monitoring pass 1 (height 166, healthy), the chain produced
+# NO block for ~4.5 minutes (last block height 166 ~10:20:55, next
+# height 167 at 10:25:20), and both nodes flipped to healthy: false
+# (seconds_since_last_block > 120s). It then self-resolved: blocks
+# resumed at 1-18s gaps, height 179, healthy: true, both nodes in sync.
+# Diagnosis (evidence, not a guess):
+# - NO errors, NO "own proposal rejected", NO "rebuild disagreed",
+#   NO miner failures in either node's log for the whole window.
+# - Both miners were running (VM node ~43% CPU, host ~51% CPU).
+# - The DAA target for height 167 was D=256 (8 leading zero bits);
+#   a demo `mine` run on the VM found a solution at that target in
+#   12.6s (273 nonces, ~22 H/s single-threaded). Two miners at that
+#   rate should produce a block in ~6s, so a 265s gap is NOT a
+#   random long tail (p ~ e^-40).
+# - Most consistent explanation: CPU throttling on the burstable /
+#   shared hosts (Oracle 1-OCPU micro has CPU credits; the Muse VM
+#   shares ~1.5 CPUs). Both miners were runnable but starved of
+#   cycles for a few minutes, then recovered. NOT proven from inside
+#   the VMs (no hypervisor metrics visible); recorded as the leading
+#   hypothesis. The DAA ramp makes such gaps more likely as D rises:
+#   D doubles every ~20 blocks while the chain runs ahead of the
+#   60s schedule (D was 128 at height 160, 256 at 171); equilibrium
+#   is D ~2,400 at ~40 H/s combined, i.e. ~60s blocks. Until D
+#   stabilises, block times will stretch and the 120s healthy
+#   threshold will trip on ordinary slow stretches.
+# WATCHDOG NOTE (for the parent's cron): do NOT treat a 2-5 minute
+# gap as a dead chain. Investigate only after ~15-20 minutes without
+# a block, or if a node is down / peers drop to 0 / the two nodes
+# disagree on height or root. A restart is NOT the fix for a DAA /
+# throttling gap — the chain resumes on its own.
+# At the time of this addendum (10:27): height 179, D 256, both
+# healthy, VM node proposed 24/179 blocks (all of 173-178).
+
+# ADDENDUM (parent verification, 2026-12-01 ~17:35 +07): second stall
+# at height 179 — MINER-IDLE DEADLOCK, not throttling. Corrects the
+# 4.5-min stall hypothesis above.
+# - After the launch the chain stuck at height 179 (last finalized
+#   178) for 11+ min, both nodes healthy: false, no errors and no
+#   "own proposal rejected" in either log after the two early ones
+#   (10:16:27/28, timestamp == MTP at genesis, benign).
+# - Decisive measurement: BOTH miner threads at 0 CPU ticks over a
+#   5-10 s sample (VM node sicash-miner TID 8089: 18557 -> 18557 in
+#   10 s; bootstrap sicash-miner TID 36827: 31558 -> 31558 in 5 s).
+#   The miners were BLOCKED waiting for a job, not starved of
+#   cycles — the "CPU throttling" hypothesis for the earlier stall
+#   is NOT supported by this evidence (host load was 0.20, 389 MB
+#   free; the miners were idle, not slow).
+# - Mechanism (from node.rs): the miner thread, after finding a
+#   solution, sends it and blocks on job_rx.recv() for the next job.
+#   The main loop only issues a new job via maybe_prepare_mining_job
+#   when the height advances or the job's prev_hash changes — and it
+#   returns early (no new job) while self.mining_job still holds the
+#   solved job for the current height. If the solved block does not
+#   finalize promptly, the height never advances, no new job is ever
+#   sent, and the miner idles forever: a liveness deadlock. Both
+#   miners hit it at the same height (they had both solved a job for
+#   179).
+# - The production DAA target for height 180 was D=256 (8 leading
+#   zero bits, ASERT estimate: 178 blocks in ~629 s vs 10,680 s at
+#   60 s spacing -> D_real ~334, power-of-two target floors to 256).
+#   A demo `mine` at that target found a solution in 9.5 s (~24
+#   H/s single-threaded), so the hashrate was fine — the miners
+#   simply were not running. Note: the demo's default --target-bits
+#   is 8, i.e. it tests D=256 by default; it does NOT read the DAA
+#   target from the node. Do not quote a demo run as the DAA target.
+# - Recovery (proven live): restart the VM node only (kill PID 8086,
+#   restart with the Part D binary + Part D datadir, tunnels already
+#   up). Height 179 -> 181 within 15 s, -> 189 in ~75 s, -> 196 with
+#   both nodes agreeing on root c623d005...; miner thread back to
+#   ~93% of a core (463 ticks / 5 s). Bonded total at 196: 2,080 =
+#   100 + 1,000 + 5x196 EXACT. The bootstrap's miner is still idle
+#   (same deadlock) — the VM node's miner alone is producing blocks
+#   and the bootstrap votes/finalizes them, so the chain is healthy,
+#   but the bootstrap miner will idle again until it is restarted
+#   (its next restart will re-issue its job; not done now — the chain
+#   does not need it).
+# - The RPC tunnel 19443 went stale during verification ("Resource
+#   temporarily unavailable" while the process still LISTENed);
+#   restarted the tunnel (new PID 10228) and the bootstrap health
+#   check recovered. The P2P tunnel 19333 never dropped — consensus
+#   kept finalizing through it.
+# - OPEN FINDING (for D-work / a Phase 14 fix): the miner must not
+#   idle forever after solving a job whose block has not finalized.
+#   Fix candidates: re-issue a job when the miner has no current job
+#   (track it), or clear self.mining_job once its solution is sent,
+#   or re-prepare the job on a timer while the height is unchanged.
+#   Until fixed, the watchdog (below) restarts the VM node on any
+#   >10 min gap, which is the proven recovery for this deadlock.
+# - WATCHDOG: cron `sicash-partd-watchdog` created 2026-12-01
+#   17:46 +07 (interval 5 min, owner goal:sicash-agent-native-chain-
+#   design, timeout 900 s). It checks both nodes' health, keeps state
+#   in goals/sicash-agent-native-chain-design/hidden_files/
+#   watchdog-state.txt, restores tunnels + VM node when the node is
+#   down or no block has appeared in >10 min, stays silent when
+#   healthy, and reports restores/forks to Boss. It does NOT restart
+#   the bootstrap service and does NOT treat a 2-5 min gap as dead.
+# - Verification summary (parent, independent of the coordinator):
+#   git HEAD 4bb85dd, commits 4d4ce2d -> 9108f4d -> c5218ec ->
+#   4bb85dd, tree clean; chain-id constant PUBLIC_TESTNET_CHAIN_ID_3
+#   = 0x53_49_43_41_53_48_00_04 with pinning test (4 chain-id tests
+#   pass, 0 fail); Part D binary sha256 ef587028...1446 re-verified;
+#   both nodes at height 196, same root c623d005..., healthy, peers
+#   1-1; faucet 999,000 (nonce 1); JOIN.md + bootstrap.txt point at
+#   the new chain. Full release cargo test re-run was started by the
+#   parent but KILLED mid-run (it competed for the VM's ~1.5 CPUs
+#   while the stall was being diagnosed); the 526/0/1 count is the
+#   coordinator's run, and the only delta vs the parent-verified 525
+#   baseline is the 1 new pinning test (confirmed passing) plus a
+#   test-only polling fix.

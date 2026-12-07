@@ -1,0 +1,93 @@
+== building sicash-node
+warning: function `cert_pubkey_matches` is never used
+   --> crates/sicash-networking/src/tls.rs:323:8
+    |
+323 | pub fn cert_pubkey_matches(cert_der: &[u8], expected: &[u8; 32]) -> bool {
+    |        ^^^^^^^^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+   --> crates/sicash-node/src/rpc.rs:193:16
+    |
+193 |             Ok(mut stream) => {
+    |                ----^^^^^^
+    |                |
+    |                help: remove this `mut`
+    |
+    = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+   --> crates/sicash-node/src/rpc.rs:218:16
+    |
+218 |             Ok(mut stream) => {
+    |                ----^^^^^^
+    |                |
+    |                help: remove this `mut`
+
+== initializing nodes 0-3 (chain 6001401926297059329) and nodeX (wrong chain 6001401926297059429) in /tmp/sicash-recovery-67685
+== genesis written (/tmp/sicash-recovery-67685/genesis.txt); wrong-chain genesis differs only in chain_id:
+2c2
+< chain_id = 6001401926297059329
+---
+> chain_id = 6001401926297059429
+== Scenario A: wrong chain id — nodes 0-3 finalize, nodeX (chain 6001401926297059429) must not join
+== Scenario A: main net at height 7 before nodeX starts; roots:
+state root (all agree): a0a0588944b684adad3fbbaec3b914bbc59f8729088294aa173ada1c2ea69643
+--- nodeX status while connected (live RPC):
+chain_id: 6001401926297059429
+height: 0
+state_root: a0a0588944b684adad3fbbaec3b914bbc59f8729088294aa173ada1c2ea69643
+epoch: 0
+peers: 1
+mempool: 0 txs (0 bytes)
+node_id: 6e26735c61f050f77edbe01800b4bb419d0ca8aab01cbe4823c595c5fb1d4076
+address: 3a7feb0bfb0140abc15398a6abfff2028c1c0b6c5fe11ca254ec1981e9c8d0f9
+listen: 127.0.0.1:11337
+rpc: 127.0.0.1:11447
+--- node0 status for comparison:
+chain_id: 6001401926297059329
+height: 13
+state_root: a0a0588944b684adad3fbbaec3b914bbc59f8729088294aa173ada1c2ea69643
+epoch: 0
+peers: 4
+mempool: 0 txs (0 bytes)
+node_id: 3b0f6aa26fa0bd883987b990c8db6b6fec00c00f63093f72168d49a0c111fd93
+address: 469516f657bd604df18ee1921421e1ba6a4c188cb1613db98a31f7f905fb02eb
+listen: 127.0.0.1:11333
+rpc: 127.0.0.1:11443
+Scenario A: main-net height 7 -> 37 -> 48; nodeX height: '0' -> '0' (empty = no finalized height yet)
+state root (all agree): a0a0588944b684adad3fbbaec3b914bbc59f8729088294aa173ada1c2ea69643
+Scenario A: nodeX never finalized (height: '0')
+--- nodeX log rejection evidence:
+sync-block-rejected lines: 584
+rejected-finalized lines: 0
+sync block rejected: finality proof: bad precommit signature: signature does not verify
+sync block rejected: finality proof: bad precommit signature: signature does not verify
+sync block rejected: finality proof: bad precommit signature: signature does not verify
+SICASH node: peer_id=6e26735c61f050f77edbe01800b4bb419d0ca8aab01cbe4823c595c5fb1d4076 address=3a7feb0bfb0140abc15398a6abfff2028c1c0b6c5fe11ca254ec1981e9c8d0f9 listen=127.0.0.1:11337 chain_id=6001401926297059429 height=0
+--- node0 log: wrong-chain peer evidence (expected: silent at the proposal path):
+rejected-finalized lines on node0: 0
+== Scenario A PASS: wrong-chain node rejected, main net kept finalizing
+== Scenario B: partition 3+1 — restarting nodes 0-2 fresh, node 3 isolated
+state root (all agree): a0a0588944b684adad3fbbaec3b914bbc59f8729088294aa173ada1c2ea69643
+== Scenario B: common pre-partition snapshot: height 50 root a0a0588944b684adad3fbbaec3b914bbc59f8729088294aa173ada1c2ea69643
+--- node3 status while partitioned (live RPC):
+chain_id: 6001401926297059329
+height: 50
+state_root: a0a0588944b684adad3fbbaec3b914bbc59f8729088294aa173ada1c2ea69643
+epoch: 0
+peers: 0
+mempool: 0 txs (0 bytes)
+node_id: 0757da15c94f757fa77560cbc29a28880feec60afed93571420578320d34be50
+address: 47dd340dff0c84cbb423bcfeaa9981f998c32a52e7f60254de1f25967e131585
+listen: 127.0.0.1:11340
+rpc: 127.0.0.1:11446
+Scenario B (partitioned): majority height 50 -> 67 -> 77; node3 height 50 -> 50, root a0a0588944b684adad3fbbaec3b914bbc59f8729088294aa173ada1c2ea69643
+state root (all agree): a0a0588944b684adad3fbbaec3b914bbc59f8729088294aa173ada1c2ea69643
+== Scenario B (partition) PASS: 3-node side finalized to 77, 1-node side frozen at (50, a0a0588944b684adad3fbbaec3b914bbc59f8729088294aa173ada1c2ea69643) — no divergent finalized history
+== Scenario B: healing — node 3 rejoins via bootstrap
+state root (all agree): a0a0588944b684adad3fbbaec3b914bbc59f8729088294aa173ada1c2ea69643
+== Scenario B (heal) PASS: node 3 synced to height 77 with the same state root
+== Scenario C SKIP: no --with-v2-bin given (live version rejection not exercised; unit tests cover it — see evidence)
+RECOVERY EXERCISE PASS: A wrong-chain-id rejected, B partition 3+1 + heal, C SKIP

@@ -1,0 +1,132 @@
+warning: function `cert_pubkey_matches` is never used
+   --> crates/sicash-networking/src/tls.rs:323:8
+    |
+323 | pub fn cert_pubkey_matches(cert_der: &[u8], expected: &[u8; 32]) -> bool {
+    |        ^^^^^^^^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+   --> crates/sicash-node/src/rpc.rs:193:16
+    |
+193 |             Ok(mut stream) => {
+    |                ----^^^^^^
+    |                |
+    |                help: remove this `mut`
+    |
+    = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: variable does not need to be mutable
+   --> crates/sicash-node/src/rpc.rs:218:16
+    |
+218 |             Ok(mut stream) => {
+    |                ----^^^^^^
+    |                |
+    |                help: remove this `mut`
+
+== genesis total: 4*1000000 + 4*1000 + 50000 = 4054000
+== all 4 nodes at height >= 6
+tx_hash: 2939815fa75ca017770dd784b4eda775b1bd52d24b2a0bc1515ec7b1d06b0fc6
+status:  accepted
+faucet: dripped 1000 TEST tokens to 9999999999999999999999999999999999999999999999999999999999999999
+faucet: TEST tokens are worthless by design; see docs/testnet/FAUCET.md
+tx_hash: beee7e3720b35e9923a9e1adc0998ab9f714ffe2e5ab24decf8544c896d3dff4
+status:  accepted
+== faucet dripped 1000 to R1; node0 transferred 2500 to R2
+== both transfers settled (R1=1000, R2=2500)
+===== run 1: full address list (expect SUPPLY OK) =====
+== node 127.0.0.1:9443 height 11 state_root 1399c726e5d73975a86a405f6b858d69d8ae49986ca501e6ae02cf533196cd1f
+== genesis /tmp/sicash-supply-testnet-69836/genesis.txt: 9 fund lines
+== querying funded addresses
+   fund 1e514da984f0e353ee178b643170d2c30fa479e5354bf7d2d9c73d6a01261f81 balance 997400
+   fund c37612601cbee7d72bd6b31c6dbe39ab2cc0ee7138b95addaed7b0cfb4c0498d balance 1000
+   fund 52e16b49a0bd3cd6c0fa5fc6a2a2af1c446c51602595e01e9667fd5f80de3838 balance 999900
+   fund 6554958d01e77491a60b3fec399ed2d4c85a98d58aa3cc40a8438dd00aeed72d balance 1000
+   fund f17e97f3527b6c4e31f920ea764f13dc4b67431cf7fea71de6da161c49354426 balance 999900
+   fund 6a63a23a0667a58ce2ab454685fe81a99ce44fd2c114c37fcd32a6e5099399c2 balance 1000
+   fund 2d14c5cf88fc2dd0e59fa19305173ff9056accc82443c3f27d5e303ce4c4726e balance 999900
+   fund 55f947806adc15bb169a8ed8133b866454aa6f196b44d0d3e38e677a19685927 balance 1000
+   fund 8e7f30017ecd1748614cfdc7cdf91ef021a2633b3f1fd0401cf98521c4af72f7 balance 49000
+== querying extra addresses from /tmp/sicash-supply-testnet-69836/extra-addresses.txt
+   extra 9999999999999999999999999999999999999999999999999999999999999999 balance 1000
+   extra 8888888888888888888888888888888888888888888888888888888888888888 balance 2500
+== querying genesis validators
+   validator 1e514da984f0e353ee178b643170d2c30fa479e5354bf7d2d9c73d6a01261f81 bonded+unbonding: 100 0
+   validator 52e16b49a0bd3cd6c0fa5fc6a2a2af1c446c51602595e01e9667fd5f80de3838 bonded+unbonding: 100 0
+   validator f17e97f3527b6c4e31f920ea764f13dc4b67431cf7fea71de6da161c49354426 bonded+unbonding: 100 0
+   validator 2d14c5cf88fc2dd0e59fa19305173ff9056accc82443c3f27d5e303ce4c4726e bonded+unbonding: 100 0
+== supply reconciliation
+   genesis_total : 4054000
+   balances      : 4053600
+   bonded        : 400
+   unbonding     : 0
+   burns         : 0 (operator-supplied; not visible via RPC)
+   bridge_locked : 0 (operator-supplied; not visible via RPC)
+   slashed       : 0 (operator-supplied; no cumulative ledger in state)
+   accounted     : 4054000
+SUPPLY OK: accounted == genesis_total, no unexplained remainder
+run 1 exit code: 0
+===== run 2: recipients omitted (expect MISMATCH missing 3500) =====
+== node 127.0.0.1:9443 height 14 state_root 1399c726e5d73975a86a405f6b858d69d8ae49986ca501e6ae02cf533196cd1f
+== genesis /tmp/sicash-supply-testnet-69836/genesis.txt: 9 fund lines
+== querying funded addresses
+   fund 1e514da984f0e353ee178b643170d2c30fa479e5354bf7d2d9c73d6a01261f81 balance 997400
+   fund c37612601cbee7d72bd6b31c6dbe39ab2cc0ee7138b95addaed7b0cfb4c0498d balance 1000
+   fund 52e16b49a0bd3cd6c0fa5fc6a2a2af1c446c51602595e01e9667fd5f80de3838 balance 999900
+   fund 6554958d01e77491a60b3fec399ed2d4c85a98d58aa3cc40a8438dd00aeed72d balance 1000
+   fund f17e97f3527b6c4e31f920ea764f13dc4b67431cf7fea71de6da161c49354426 balance 999900
+   fund 6a63a23a0667a58ce2ab454685fe81a99ce44fd2c114c37fcd32a6e5099399c2 balance 1000
+   fund 2d14c5cf88fc2dd0e59fa19305173ff9056accc82443c3f27d5e303ce4c4726e balance 999900
+   fund 55f947806adc15bb169a8ed8133b866454aa6f196b44d0d3e38e677a19685927 balance 1000
+   fund 8e7f30017ecd1748614cfdc7cdf91ef021a2633b3f1fd0401cf98521c4af72f7 balance 49000
+== querying genesis validators
+   validator 1e514da984f0e353ee178b643170d2c30fa479e5354bf7d2d9c73d6a01261f81 bonded+unbonding: 100 0
+   validator 52e16b49a0bd3cd6c0fa5fc6a2a2af1c446c51602595e01e9667fd5f80de3838 bonded+unbonding: 100 0
+   validator f17e97f3527b6c4e31f920ea764f13dc4b67431cf7fea71de6da161c49354426 bonded+unbonding: 100 0
+   validator 2d14c5cf88fc2dd0e59fa19305173ff9056accc82443c3f27d5e303ce4c4726e bonded+unbonding: 100 0
+== supply reconciliation
+   genesis_total : 4054000
+   balances      : 4050100
+   bonded        : 400
+   unbonding     : 0
+   burns         : 0 (operator-supplied; not visible via RPC)
+   bridge_locked : 0 (operator-supplied; not visible via RPC)
+   slashed       : 0 (operator-supplied; no cumulative ledger in state)
+   accounted     : 4050500
+SUPPLY MISMATCH: missing 3500 (genesis_total 4054000 - accounted 4050500); unaccounted supply — check for unlisted addresses, unreported burns/locks/slashes
+run 2 exit code: 1
+===== run 3: tampered genesis +1 (expect MISMATCH missing 1) =====
+== node 127.0.0.1:9443 height 16 state_root 1399c726e5d73975a86a405f6b858d69d8ae49986ca501e6ae02cf533196cd1f
+== genesis /tmp/sicash-supply-testnet-69836/genesis-tampered.txt: 9 fund lines
+== querying funded addresses
+   fund 1e514da984f0e353ee178b643170d2c30fa479e5354bf7d2d9c73d6a01261f81 balance 997400
+   fund c37612601cbee7d72bd6b31c6dbe39ab2cc0ee7138b95addaed7b0cfb4c0498d balance 1000
+   fund 52e16b49a0bd3cd6c0fa5fc6a2a2af1c446c51602595e01e9667fd5f80de3838 balance 999900
+   fund 6554958d01e77491a60b3fec399ed2d4c85a98d58aa3cc40a8438dd00aeed72d balance 1000
+   fund f17e97f3527b6c4e31f920ea764f13dc4b67431cf7fea71de6da161c49354426 balance 999900
+   fund 6a63a23a0667a58ce2ab454685fe81a99ce44fd2c114c37fcd32a6e5099399c2 balance 1000
+   fund 2d14c5cf88fc2dd0e59fa19305173ff9056accc82443c3f27d5e303ce4c4726e balance 999900
+   fund 55f947806adc15bb169a8ed8133b866454aa6f196b44d0d3e38e677a19685927 balance 1000
+   fund 8e7f30017ecd1748614cfdc7cdf91ef021a2633b3f1fd0401cf98521c4af72f7 balance 49000
+== querying extra addresses from /tmp/sicash-supply-testnet-69836/extra-addresses.txt
+   extra 9999999999999999999999999999999999999999999999999999999999999999 balance 1000
+   extra 8888888888888888888888888888888888888888888888888888888888888888 balance 2500
+== querying genesis validators
+   validator 1e514da984f0e353ee178b643170d2c30fa479e5354bf7d2d9c73d6a01261f81 bonded+unbonding: 100 0
+   validator 52e16b49a0bd3cd6c0fa5fc6a2a2af1c446c51602595e01e9667fd5f80de3838 bonded+unbonding: 100 0
+   validator f17e97f3527b6c4e31f920ea764f13dc4b67431cf7fea71de6da161c49354426 bonded+unbonding: 100 0
+   validator 2d14c5cf88fc2dd0e59fa19305173ff9056accc82443c3f27d5e303ce4c4726e bonded+unbonding: 100 0
+== supply reconciliation
+   genesis_total : 4054001
+   balances      : 4053600
+   bonded        : 400
+   unbonding     : 0
+   burns         : 0 (operator-supplied; not visible via RPC)
+   bridge_locked : 0 (operator-supplied; not visible via RPC)
+   slashed       : 0 (operator-supplied; no cumulative ledger in state)
+   accounted     : 4054000
+SUPPLY MISMATCH: missing 1 (genesis_total 4054001 - accounted 4054000); unaccounted supply — check for unlisted addresses, unreported burns/locks/slashes
+run 3 exit code: 1
+===== verdict =====
+LIVE RUN PASS: OK(0) / missing(1) / missing(1) as expected
+work dir kept at: /tmp/sicash-supply-testnet-69836

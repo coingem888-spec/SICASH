@@ -1,0 +1,32 @@
+# SICASH public testnet bootstrap peers (Phase 13).
+#
+# One `host:port` per line. These are the addresses a joining
+# node dials first (config `bootstrap`, or `--bootstrap` on
+# the command line). They are starting points only, never
+# authorities (ADR-016): once a node learns peers by exchange
+# it remembers them in `peers.txt` and keeps working after the
+# bootstrap sources disappear.
+#
+# Current chain (fresh launch 2026-12-07, Part J, mining live):
+#   chain id 6001401926297059338 (suffix 0x0A)
+#   bootstrap node sicash-bootstrap (Oracle Toronto)
+#   node id 557b188a77c53edc969162c977041b2c3b5a2fbfad67d3b56f01647689dfe27a
+#   genesis: docs/testnet/genesis-launch-2026-12-07-partj.txt
+#
+# History: launched 2026-12-06 on chain id 6001401926297059337 —
+# that chain is ABANDONED (final height 1282, superseded by the Part J fresh launch for the ADR-111–116 fixes, not by a failure); do not use it.
+# Launched 2026-12-04 on chain id 6001401926297059336 —
+# that chain is ABANDONED (final height 2928, superseded by the Part I fresh launch for the ADR-110 re-dial fix, not by a failure); do not use it.
+# Launched 2026-12-03 on chain id 6001401926297059335 —
+# that chain is ABANDONED (final height 2078, height 917 finalized with an empty finality proof, ADR-109 — no late joiner can sync past it); do not use it.
+# Launched 2026-12-03 on chain id 6001401926297059334 —
+# that chain is ABANDONED (final height 380, proposal-vs-LOCK split livelock); do not use it.
+# Launched 2026-12-02 on chain id 6001401926297059333 —
+# that chain is ABANDONED (final height 190, vote-split livelock); do not use it.
+# Launched 2026-12-01 on chain id 6001401926297059332 —
+# that chain is ABANDONED (final height 732, vote-split livelock); do not use it.
+# Launched 2026-11-30 on chain id 6001401926297059331 —
+# that chain is ABANDONED (final height 44,422); do not use it.
+# Launched 2026-11-28 on chain id 6001401926297059330 —
+# that chain is ABANDONED (final height 517,430); do not use it.
+147.5.119.52:9333

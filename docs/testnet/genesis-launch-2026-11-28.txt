@@ -1,0 +1,9 @@
+# SICASH public testnet genesis (Phase 9, generated 2026-11-28T11:40:15Z).
+# TEMPORARY initial validator set: it starts the testnet only.
+# It is NOT a founder set and confers no permanent privilege;
+# any validator may join later by bonding (see docs/testnet/JOIN.md).
+# Testnet tokens are WORTHLESS by design. No real value, no mainnet.
+chain_id = 6001401926297059330
+fund bc0aab7c5f7309bd886c2af7db1107f40183be146811bc43a99fb6a5d34acef0 1000000
+validator 5fed1c9baa00883d88575b4ebe340d2cfe0ddb6c182a6c408b2598baa8e9a17d 100
+fund 7d496ed84c0c17b56d7e36c81768d1ef1392d824f3fd1e746e34d422402283ee 1000000

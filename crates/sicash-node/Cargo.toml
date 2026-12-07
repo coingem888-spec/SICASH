@@ -1,0 +1,23 @@
+[package]
+name = "sicash-node"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "SICASH node CLI (Phase 0: init and config validation only, no networking)"
+
+[[bin]]
+name = "sicash-node"
+path = "src/main.rs"
+
+[dependencies]
+sicash-core = { path = "../sicash-core" }
+sicash-consensus = { path = "../sicash-consensus" }
+sicash-mempool = { path = "../sicash-mempool" }
+sicash-networking = { path = "../sicash-networking" }
+# Phase 12 (ADR-061): RandomX PoW for the `mine` CLI demo.
+sicash-pow = { path = "../sicash-pow" }
+# ed25519-dalek: real Ed25519 key generation for node identity.
+# getrandom: OS entropy for the 32-byte key seed. Both pure Rust.
+ed25519-dalek = "2"
+getrandom = "0.3"

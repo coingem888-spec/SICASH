@@ -1,0 +1,7 @@
+RPC listening on 127.0.0.1:11448 (loopback only, no authentication — see ADR-033)
+agent registered (loop off — start with --agent to run it): id=agent
+SICASH node: peer_id=a687f8d138dba1115b7b68f2a93721e6390d63b8c8dfb6baddf1946b7197c230 address=bd6b5d3fd6be5e4665e51649c4955c7ca09a0cd5abfb8f0f54bfdad424f2dddc listen=127.0.0.1:11338 chain_id=6001401926297059329 height=0
+dial 127.0.0.1:11333 failed: bad hello: I/O error: peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+dial 127.0.0.1:11333 failed: bad hello: I/O error: peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+dial 127.0.0.1:11333 failed: bad hello: I/O error: peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof
+dial 127.0.0.1:11333 failed: bad hello: I/O error: peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof

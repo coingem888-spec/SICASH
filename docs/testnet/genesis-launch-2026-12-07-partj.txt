@@ -1,0 +1,310 @@
+# SICASH public testnet launch record — FRESH LAUNCH, 2026-12-07 (Part J, ADR-111–116 binary, MINING LIVE).
+# This is a NEW chain, not an update of the 2026-12-06 Part I chain. The
+# 2026-12-06 Part I chain (chain id 6001401926297059337, final height
+# 1282, state root 8c5a077d46d073453a01d0d20909cf914a10cec541e45b34644148f9281bc87d
+# at the coordinator's last healthy snapshot at height 1280)
+# is ABANDONED — superseded by this fresh launch to ship the six
+# 10x-programme fixes (ADR-111–116), NOT by a failure. Part I was
+# healthy at handover (all three nodes at height 1280, same root,
+# peers 2 each, bonded 8500 = 2100 + 5x1280 EXACT). No state, token,
+# or validator carries over. Part I host datadir archived to
+# /home/ubuntu/sicash-parti-archive/ (all 13 files, verified after
+# the move); VM datadir ~/workspace/sicash-vm-join-parti and demo
+# datadir ~/workspace/sicash-agent-demo-parti left in place; the
+# Part I VM/demo logs were preserved BEFORE the processes were
+# killed: docs/vote-split-investigation-part-f/evidence/
+# vm-node-2026-12-07-0709-pre-partj.log and
+# demo-node-2026-12-07-0709-pre-partj.log. The Part I binary is kept
+# at /home/ubuntu/sicash-node-parti and ~/workspace/sicash-parti-binary/.
+# Do NOT delete any of them.
+#
+# Launch decisions (Boss, 2026-12-07 14:03 +07, tapped "Launch Part J"):
+# fresh launch on the Part J binary with a new chain id
+# 6001401926297059338 (suffix 0x0A), same host 147.5.119.52, mining
+# ENABLED from genesis with PROTOCOL params (S=100,000, H=43,200,
+# epoch 1,440, pool 14,384/day, halving 730 — NOT test params; the
+# transition fires in ~14 days by mining or 30 days by height,
+# whichever first). The six fixes (ADR-111–116, commits bf869ab,
+# 77e112e, eec9800, dc371c1, 96b3786, ebedcdb) come from the 10x
+# programme Boss ordered 2026-12-06 21:31 ("investigate and
+# optimise, unreasonably ambitious, 10x better"), independently
+# verified by the coordinator before the launch decision:
+# rounds/height 21.9 -> 5.8 (3.8x), winning-proposal round ~80 ->
+# 2-3 (~27x), mesh ~40 min -> <=21 s, bad hello ~200/h/node -> 0
+# on a local 3-node testnet — but block time only 1.3x (21.5 ->
+# 16.9 s), and the Part H 1234-class stall was NOT reproduced by
+# either binary, so Fix A is NOT proven to fix that class. Nothing
+# is verified live yet: the first Part J heights ARE the
+# verification. Honest expectation for Part J: fewer wasted rounds,
+# faster mesh, cleaner logs — not a 10x faster chain.
+#
+# Binary: commit 54ff9b1 (ADR-111–116 + chain-id constant 0x0A;
+# the chain-id constant is test/genesis-only and does not change
+# node behavior), release build.
+# Binary SHA256: 941ef861908a56b38c8e35c704dd24025e4364a7dd129bba71d279426c4376e8
+# (verified on the durable copy at ~/workspace/sicash-partj-binary/sicash-node,
+# the staged host copy /home/ubuntu/sicash-node-partj, and the deployed
+# host binary /home/ubuntu/sicash-node — all three identical).
+# Full suite at 54ff9b1: 637 passed / 0 failed / 1 ignored
+# (616 baseline + 21 new tests; ADR-117, commit 13a14f3; proof in
+# docs/partj-10x/proof.md). One pre-existing TLS-timeout flake in
+# sicash-networking tests (3 full runs each failed a DIFFERENT test;
+# 6/6 pass standalone) — recorded in ADR-117, not a regression.
+#
+# Genesis (built from the scratch-init keys in the Part I / local-test
+# format, chain id 6001401926297059338 — see DEVIATION 3 below):
+#   chain_id = 6001401926297059338
+#   fund 79df141ed341e898f53337d4b06065eb22fa07d110b605bade4696ef689d64ec 1000000
+#   validator 7110eb23485c1c6ffdf5f2156d7117fca7a03a3d48ce7b3159a4f6699cf7be94 100
+#   fund 222b4d2b8d62eff13c8fe09b6aa257ead19a0f37cbda727c242c819d9b9ed98d 1000000
+# Params UNCHANGED from Parts D/E/F/G/H/I: epoch 1,440 blocks, pool 14,384/day,
+# halving 730 epochs, burn 500/solution, H=43,200 / S=100,000, min bond
+# 1,000, cap 100.
+# Genesis file SHA256: 064e7ca855a86973e7b529dfb82de12e6e1e763371963ecccd844765a5b931dc
+# (identical durable copy ~/workspace/sicash-partj-genesis.txt,
+# ~/workspace/sicash-partj-binary/partj-genesis.txt, and deployed
+# datadir genesis.txt).
+# Genesis root (height 0): hash fca3c14ec5025f530ac4c34849d68b9891e1459e801a08b2450602e3ee75a591,
+# state_root 4d66d38a4e44078df4a63eb0c498a142edde371b6f8282bf1fddcd6946244e7a,
+# bonded 100. (Confirmed in BOTH the demo and VM logs: finalized
+# height=0 with exactly this hash/root.)
+#
+# Bootstrap (host 147.5.119.52, systemd service sicash-node):
+#   node id: 557b188a77c53edc969162c977041b2c3b5a2fbfad67d3b56f01647689dfe27a
+#   address: 79df141ed341e898f53337d4b06065eb22fa07d110b605bade4696ef689d64ec
+#   validator pubkey: 7110eb23485c1c6ffdf5f2156d7117fca7a03a3d48ce7b3159a4f6699cf7be94 (stake 100)
+#   faucet: 222b4d2b8d62eff13c8fe09b6aa257ead19a0f37cbda727c242c819d9b9ed98d (balance 1,000,000, nonce 0)
+#   P2P 0.0.0.0:9333, RPC 127.0.0.1:9443 (loopback-only).
+#   Datadir: /home/ubuntu/sicash-partj-bootstrap.
+#   Config: chain_id = 6001401926297059338, listen_addr = "0.0.0.0:9333",
+#   rpc_addr = "127.0.0.1:9443", advertise_addr = "147.5.119.52:9333"
+#   (NEW for Part J, ADR-113 — top-level key per config.rs render/parse).
+#   Service started 2026-12-07 07:06:34 UTC (14:06:34 +07), PID 117685.
+#   ExecStart=/home/ubuntu/sicash-node run --datadir /home/ubuntu/sicash-partj-bootstrap
+#   — NO --agent; no agent.log in datadir (Part D spam defect not carried over).
+#   Solo-mining check (height 82): bonded 510 = 100 + 5x82 EXACT, healthy: true.
+#
+# VM node (this machine, fresh datadir ~/workspace/sicash-vm-join-partj):
+#   node id: a3f15e0ab9d486f394d0844d9a87eec24b4949376dffc4e803e0deaa12e54991
+#   address: b7a4f516c0f46bae9f2a55c596318323c175c1ed49fd04787c2ed035aa8d2689
+#   validator pubkey: 43ab02e75115a88e9177a1b4bf4821983179d0f2458d07bca84c073206baba58
+#   listen 127.0.0.1:9334, RPC 127.0.0.1:9444, bootstrap via tunnel 127.0.0.1:19333.
+#   Mining ON (no --no-mine, no --agent). Process pid 7593, log /tmp/vm-join-partj.log.
+#   Init used the real Part J genesis (chain ...9338, bootstrap validator 7110eb23...,
+#   faucet 222b4d2b...). Binary SHA verified before use.
+# Tunnels (same host ports as Part I, keepalives
+# ServerAliveInterval=15 + ServerAliveCountMax=3): P2P 19333 -> host 9333 pid 2033;
+# RPC 19443 -> host 9443 pid 2036; both LISTEN (already up from Part I, no rebuild
+# needed; bootstrap health via 19443 answered before node start at height 129).
+#
+# Faucet drip (VM): 1,000 TEST to the VM address, tx
+# ec3dccd2773800f54a7e37cfe921fbe8d593ed0fb15d682d8423684ae2fceba9
+# (executed on the host with the bootstrap faucet key via host-local RPC 9443).
+# Settled immediately — account exists, balance 1,000, nonce 0.
+# VM bond: tx 4c9bb57b4c3aa2611ac6d261e771bc0d5bb3cd21c451479465f25cd32967fc83,
+# 1,000 bonded. VM validator status: bonded; VM account balance 0, nonce 1
+# after bonding.
+#
+# Demo node (third node, fresh datadir ~/workspace/sicash-agent-demo-partj):
+#   node id: 5fbe55e472a51654c775e31821e6e1a318758e99b286e21c90a212a774e88acd
+#   address: 48c58b91886f613ea79300ec322cadcc1ff409837da7c213675c02e846b5f575
+#   validator pubkey: 13be04666ea7663433e6ab5699e4f13428e152c22cd576751a06c179f6fe1a61
+#   listen 127.0.0.1:9335, RPC 127.0.0.1:9445, bootstrap via tunnel 127.0.0.1:19333.
+#   Mining ON (no --no-mine, no --agent). Process pid 7594, log /tmp/demo-partj.log.
+#   It synced 0 -> tip within ~1 minute of start (its log shows finalized
+#   heights 0..178 in order, height 0 root = genesis root 4d66d38a…).
+#   Empty-proof rejections in its log: 0
+#   (`precommit power 0 does not reach quorum`: 0 in /tmp/demo-partj.log and
+#   0 in /tmp/vm-join-partj.log — the ADR-109 failure did NOT recur).
+# Faucet drip (demo): 1,000 TEST to the demo address, tx
+# 013e876fa69a43e4e03115f9894216ca42819871c37625b51f15628d71669c2a,
+# settled in ~10 s (try 2 of the poll) — no 2-minute mempool delay this time.
+# Demo bond: tx aae475117bcf6ce4d5544c823cbd0ecd7bfc5abd6e186d10450aa2a200c476ff,
+# 1,000 bonded. Demo validator status: bonded; demo account balance 0, nonce 1.
+# Faucet after both drips: balance 998,000, nonce 2 — exactly two 1,000 drips.
+#
+# Verification evidence (all three nodes healthy, same height/root at every check):
+#   Handoff baseline (height 178, ~14:15 +07): all three height 178,
+#   root 07c732607bd461461378199a7f0b8f40130afac03e15a42aa5741d1a43041275,
+#   healthy: true, peers 2 / 2 / 2 (FULL MESH — VM and demo connected to
+#   each other as well as the bootstrap; Part I never got past 1/1/2 star
+#   in its first 28 minutes). Bonded_total 2990 = 2100 + 5x178 EXACT.
+#   Per-validator at height 178: bootstrap 880 = 100 + 156x5 (156 blocks);
+#   VM 1,070 = 1,000 + 14x5 (14 blocks); demo 1,040 = 1,000 + 8x5 (8 blocks);
+#   156 + 14 + 8 = 178. Bonded total 2,990 = 100 + 1,000 + 1,000 + 5x178 EXACT.
+#   Coordinator independent check (height 180, ~14:19 +07): all three height 180,
+#   root 80fe3f4f4d638fa603843c9ecf2cf8437692dd3cd2dee118422cc7fb0267bf4e,
+#   healthy: true, peers 2 / 2 / 2. Bonded_total 3000 = 2100 + 5x180 EXACT.
+#   Coordinator check (height 183): height 183, bonded 3015 = 2100 + 5x183 EXACT,
+#   epoch 0, pool 14384, transition pow (183/43200; bonded 3015/100000).
+#   `own proposal rejected`: 1 in /tmp/demo-partj.log (height 160, round 2)
+#   and 1 in /tmp/vm-join-partj.log (height 151, round 0). Each is a SINGLE
+#   benign propose-race: a different proposal had already been accepted for
+#   that round, and the round's block finalized immediately afterwards.
+#   NOT a wedge (Part F: 19 rejections, chain stalled) and NOT an empty
+#   proof.
+#   `bad hello` (ADR-114 live check): 1 in the VM log, 0 in the demo log
+#   over the whole verification window — vs ~200/h/node on Part I. The
+#   re-dial churn fix holds live so far.
+#
+# MESH NOTE (ADR-113/114, first live evidence): peers reached 2/2/2 by
+# the first verification at height 178, ~3 minutes after the VM/demo
+# nodes started (Part I took ~40 min to self-resolve from 1/1/2).
+# The VM log shows 1 `connected peer=` line to the demo and 1 to the
+# bootstrap. The bootstrap now advertises its public address
+# (147.5.119.52:9333) in Hello, and 0.0.0.0 is filtered from dial
+# candidates. If the mesh degrades to a star again, that is a
+# regression of ADR-113 worth investigating — but a star still
+# finalizes, as Part I proved.
+#
+# DEVIATIONS (all accepted, with justification):
+# 1. Binary staged first: direct scp to /home/ubuntu/sicash-node while
+#    Part I was running would fail with ETXTBSY (a running executable
+#    cannot be opened for write). Staged to /home/ubuntu/sicash-node-partj,
+#    SHA verified, then copied to the deployed path after the service
+#    stopped — the same staged+deployed pattern Part I used. End state
+#    is exactly as tasked. Old Part I binary preserved at
+#    /home/ubuntu/sicash-node-parti, SHA 9b279820… (matches Part I record).
+# 2. Systemd unit edited: ExecStart had to change from
+#    sicash-parti-bootstrap to sicash-partj-bootstrap; otherwise the
+#    service would have restarted Part I. No other unit change (still
+#    no --agent, Restart=always untouched).
+# 3. Genesis construction: `init` without `--genesis` writes no
+#    genesis.txt, so the genesis was built from the init-generated keys
+#    in the Part I / local-test format and validated by a scratch
+#    `init --genesis` into /tmp/sicash-partj-validate (accepted,
+#    "1 validators", params epoch 1440, pool 14384, halving 730,
+#    burn 500, H=43200 / S=100000, min bond 1000, cap 100), then
+#    installed into the scratch-init datadir — which is the deployed
+#    datadir, so the validator key matches the genesis. The validate
+#    datadir had different keys (as expected) and was deleted. The
+#    genesis.txt in the datadir IS the real genesis; its SHA is above.
+#    Live proof the key matches: the bootstrap mines solo and finalizes
+#    (bonded 510 = 100 + 5x82 at height 82), and both joiners synced
+#    from height 0 with the genesis root.
+# 4. Cosmetic: init prints `(public testnet: 6001401926297059333)` — a
+#    stale constant label in the binary. The actual chain id is
+#    ...9338 everywhere it matters (config, health, status, genesis).
+#    Recorded here; not a launch blocker.
+# 5. Part I final height: coordinator snapshot 1280, service log ~1282
+#    when stopped — the chain advanced a few blocks between the snapshot
+#    and the stop. Expected; 1282 is recorded as the final height.
+#
+# Incidents / notes:
+# 1. The Part I chain stalled at height 1221 for ~17 min on 2026-12-07
+#    ~12:55–13:12 +07 (round-misalignment after a cell replacement:
+#    bootstrap ~1 round ahead voting nil, VM+demo 11 power short of
+#    quorum) and self-healed to 1224 without a restart — the same
+#    signature as the Part H 1234 stall (19 min). This is the class of
+#    stall Fix A (ADR-111) is meant to kill; Part J is its first live
+#    test. Watch the first Part J restarts for the same pattern.
+# 2. Watchdog: DISABLED by the coordinator before this deploy (step 0)
+#    so it could not restore Part I mid-launch; repointed to Part J
+#    and re-enabled after verification (see below).
+#
+# Watchdog: repointed to Part J (cron sicash-partd-watchdog, retitled
+# "SICASH Part J chain watchdog", body pins Part J binary + SHA
+# 941ef861... + chain ...9338, log /tmp/vm-join-partj.log, datadir
+# ~/workspace/sicash-vm-join-partj, stall signal = bootstrap
+# seconds_since_last_block, plus the standing rules: any empty-proof
+# rejection on Part J means STOP and report; a vote-split wedge is NOT
+# fixed by restarting; expected peers 2/2/2 (mesh), floor 1 each;
+# `bad hello` should be ~0 on Part J (ADR-114) — record a return to
+# Part I rates, do not restart for it alone).
+#
+# Files:
+# - VM log: /tmp/vm-join-partj.log (pid 7593)
+# - Demo log: /tmp/demo-partj.log (pid 7594)
+# - Part J binary + genesis: ~/workspace/sicash-partj-binary/ (sicash-node, partj-genesis.txt)
+# - Genesis durable copy: ~/workspace/sicash-partj-genesis.txt
+# - Host Part J binary: /home/ubuntu/sicash-node (staged copy /home/ubuntu/sicash-node-partj)
+# - Host Part J datadir: /home/ubuntu/sicash-partj-bootstrap
+# - Host Part J genesis: /home/ubuntu/sicash-partj-genesis.txt
+# - Part I host datadir archived: /home/ubuntu/sicash-parti-archive/
+# - Part I VM/demo datadirs left in place: ~/workspace/sicash-vm-join-parti,
+#   ~/workspace/sicash-agent-demo-parti
+# - Part I logs preserved: docs/vote-split-investigation-part-f/evidence/
+#   vm-node-2026-12-07-0709-pre-partj.log,
+#   demo-node-2026-12-07-0709-pre-partj.log
+# - 10x programme: docs/partj-10x/ (audit.md, baseline-measurements.md, proof.md)
+#
+# Restore runbook (Part J) — for the watchdog and for manual recovery:
+# 0. The `health` / `status` CLIs print PLAIN TEXT, not JSON.
+#    `health` has height:, state_root:, peers:, seconds_since_last_block:, healthy:.
+# 1. Verify the Part J binary: sha256sum /home/hatch/workspace/sicash-partj-binary/sicash-node
+#    must equal 941ef861908a56b38c8e35c704dd24025e4364a7dd129bba71d279426c4376e8.
+#    If it does not match, STOP and report to Boss — do not start a node
+#    from an unverified binary. NEVER use the Part I binary
+#    (~/workspace/sicash-parti-binary/) or the Part H/G/F/E/D/C binaries — different
+#    chains, incompatible chain ids.
+# 2. Check the tunnels: ss -tlnp | grep -E "19333|19443" — both must LISTEN.
+#    Restart any dead tunnel with (one command per tunnel, nohup + &):
+#      ssh -i /home/hatch/.ssh/id_ed25519 -o ProxyCommand='nc -X connect -x 198.19.0.1:3128 %h %p' -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -N -L 19333:127.0.0.1:9333 ubuntu@147.5.119.52
+#      ssh -i /home/hatch/.ssh/id_ed25519 -o ProxyCommand='nc -X connect -x 198.19.0.1:3128 %h %p' -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -N -L 19443:127.0.0.1:9443 ubuntu@147.5.119.52
+#    Keepalives are REQUIRED (the RPC tunnel goes stale without them; the P2P
+#    tunnel has constant gossip traffic so it stays alive). With ADR-110
+#    re-dial + ADR-114 dial_addr_by_peer, a rebuilt P2P tunnel should heal
+#    on its own within ~5s; restart the VM node and the demo node too if
+#    the chain is stalled (bootstrap gap >600s) after the tunnel is back.
+# 3. BEFORE any VM-node restart, COPY the live log first:
+#      cp /tmp/vm-join-partj.log ~/workspace/sicash/docs/vote-split-investigation-part-f/evidence/vm-node-<YYYY-MM-DD-HHMM>-pre-restart.log
+#    Every restart truncates /tmp/vm-join-partj.log with `>` — the Part F
+#    investigation lost its key standdown/void log lines exactly this way.
+#    A restart also destroys the vote-log evidence a future investigation needs.
+# 4. If the VM node process is still running but stuck, stop it first
+#    (kill <pid>, confirm it exited), then start it — tunnels first, node second:
+#      nohup /home/hatch/workspace/sicash-partj-binary/sicash-node run --datadir /home/hatch/workspace/sicash-vm-join-partj > /tmp/vm-join-partj.log 2>&1 &
+#    Mining is ON by default in `run`; do NOT add `--no-mine`. The node replays
+#    its chain.log on restart, then dials the bootstrap. If dials fail at first
+#    ("bad hello" / TLS timeout), the tunnel/listener may still be warming up —
+#    the node retries; check the tunnel is LISTENing and wait. Do not kill and
+#    restart in a loop.
+# 5. Verify the restore (all three must agree): run all three health checks
+#    (VM 9444, bootstrap 19443, demo 9445). Expect all `healthy: true`,
+#    peers 2 each (mesh — Part J forms it in minutes; floor is 1 each),
+#    the same `height` (within a few blocks) and the same `state_root`,
+#    and the BOOTSTRAP's `seconds_since_last_block` small (< 120).
+#    Wait up to 2 minutes and re-check once if the height is still catching up.
+#    If the demo is still syncing (height behind), wait — do NOT restart it
+#    while it is syncing.
+# 6. Stall signal: the BOOTSTRAP's `seconds_since_last_block` (via RPC 19443),
+#    NOT the VM node's (its counter resets on restart, ~ uptime). A 2-5 minute
+#    gap is a normal DAA/throttling gap — do NOT restart for that. A gap over
+#    10 minutes means the chain is stalled. Known droughts that resolved alone:
+#    Part F height 250 (~6.5 min), Part G height 305 (~8 min) — both all-nil
+#    prevotes, zero proposals, no rejection storm. Post-restart
+#    round-misalignment (bootstrap rounds ahead, VM/demo voting nil,
+#    polka=none) self-heals in ~10-19 min (Part H 1234: 19 min; Part I
+#    1221: ~17 min) — do NOT restart for it inside that window; a restart
+#    resets VM/demo rounds to 0 and RE-CREATES the misalignment. A
+#    vote-split wedge looks different: repeated `own proposal rejected`
+#    lines and split tallies (each node prevoting a different hash,
+#    neither reaching quorum). A wedge is NOT fixed by restarting
+#    (proven 3x on Part F) — preserve the logs and report to Boss
+#    instead of looping restarts. NOTE for Part J: a SINGLE
+#    `own proposal rejected` is a normal propose-race, not a wedge
+#    (two occurred at launch, heights 151 and 160, chain finalized on).
+#    A STORM of them is the wedge signal.
+# 7. If the two nodes disagree on `state_root` at the same height (a fork):
+#    STOP. Do NOT restart anything blindly. Preserve both chain.log files and
+#    report the fork to Boss immediately. If the bootstrap is behind with the
+#    SAME root, it is syncing forward — wait a minute and re-check, do not restart.
+# 8. The bootstrap itself does not answer (tunnel up, RPC dead, VM node healthy):
+#    do NOT restart the host service from the watchdog. Report it to Boss.
+#    (The bootstrap has never failed; the known failure modes are the VM node
+#    and the tunnels.) The host service is NEVER restarted except as part of a
+#    fresh-launch deploy.
+# 9. Any `precommit power 0 does not reach quorum` (empty finality proof) on
+#    Part J: STOP. Preserve all three nodes' logs and report to Boss — the
+#    ADR-109 fix must not fail this way; do not restart blindly.
+#
+# Never do:
+# - Never use the Part I binary or the Part I datadirs (~/workspace/sicash-vm-join-parti,
+#   ~/workspace/sicash-agent-demo-parti, /home/ubuntu/sicash-parti-bootstrap,
+#   /home/ubuntu/sicash-parti-archive) for the live chain. Never use the
+#   Part H/G/F/E/D/C binaries or datadirs.
+# - Never restart the bootstrap service on the host except as part of a deploy.
+# - Never treat a 2-5 minute block gap as a dead chain.
+# - Never restart the VM node without copying /tmp/vm-join-partj.log first (see step 3).
+# - Never edit MEMORY.md. Never launch mainnet, never decide Q-22 or the unbonding
+#   terms, never change chain parameters.
