@@ -11,7 +11,8 @@
 #   chain id 6001401926297059338 (suffix 0x0A)
 #   bootstrap node sicash-bootstrap (Oracle Toronto)
 #   node id 557b188a77c53edc969162c977041b2c3b5a2fbfad67d3b56f01647689dfe27a
-#   genesis: docs/testnet/genesis-launch-2026-12-07-partj.txt
+#   genesis: docs/testnet/genesis.txt (the real launch genesis —
+#   the genesis-launch-*.txt files are launch records, NOT genesis files)
 #
 # History: launched 2026-12-06 on chain id 6001401926297059337 —
 # that chain is ABANDONED (final height 1282, superseded by the Part J fresh launch for the ADR-111–116 fixes, not by a failure); do not use it.
