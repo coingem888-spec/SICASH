@@ -478,6 +478,7 @@ version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
  "getrandom 0.3.4",
+ "libc",
  "sicash-consensus",
  "sicash-core",
  "sicash-mempool",

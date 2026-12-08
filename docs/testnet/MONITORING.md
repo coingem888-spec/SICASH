@@ -43,6 +43,20 @@ state root = same chain); everything else is per-node.
 - [ ] Faucet balance (see FAUCET.md) is above 10% of its
       genesis funding; if below, plan the next genesis or
       stop advertising the faucet.
+- [ ] Faucet service answers `GET /health` on port 8080
+      (ADR-118): `curl -s http://127.0.0.1:8080/health` on
+      the host (and from outside, once the OCI ingress rule
+      exists). If it does not answer, check `systemctl status
+      faucet-server` and `journalctl -u faucet-server -n 50`
+      — the CLI still works manually (FAUCET.md), so a dead
+      service is a degraded faucet, not a chain incident.
+- [ ] Drips today are sane: count today's `drip` lines in
+      `/home/ubuntu/sicash-partj-bootstrap/faucet-state.txt`
+      (at most 100/day by the cap). A day that hits the cap
+      early, or many drips from one IP (`journalctl -u
+      faucet-server --since today | grep ': ok ' | cut -d' '
+      -f3 | sort | uniq -c | sort -nr | head`), means the
+      faucet is being drained — see FAUCET-SERVICE.md.
 - [ ] Disk: `chain.log` grows with every finalized block.
       Alert at 80% disk full; the log is append-only and
       never pruned in Phase 9 (pruning is Phase 10 work,
@@ -61,6 +75,8 @@ state root = same chain); everything else is per-node.
 | Height lag | > 20 heights behind the fastest node for > 5 min | The node is not syncing (sync requests failing, or a bad finality proof being rejected — check the node log for `rejected finalized block`). |
 | Mempool | > 1,000 txs or > 1 MiB for > 10 min | Submissions outpace inclusion; check block production. (The mempool caps at its configured limits — ADR-032 — so this is a symptom, not a crash risk.) |
 | Faucet balance | < 10% of genesis funding | Plan the next genesis funding round; see FAUCET.md. |
+| Faucet service `/health` | no answer for > 10 min | `systemctl status faucet-server`; `journalctl -u faucet-server -n 50`. The CLI still drips manually — degraded faucet, not a chain incident. If the service is down AND the CLI fails, check the node RPC (127.0.0.1:9443) first. |
+| Faucet drips today | at the 100/day cap, or one IP at its 5/day limit repeatedly | Possible drain: check the balance and the per-IP counts in `journalctl -u faucet-server`; see FAUCET-SERVICE.md §Abuse. |
 | Disk | > 80% full | `chain.log` growth. Archive or move the data directory; do not delete the log of a running node. |
 
 ## What the health flag does NOT mean

@@ -29,9 +29,14 @@
 //! decision (the cooldown is 24 h, the cap is today's total),
 //! so the file stays bounded. A drip is recorded only AFTER
 //! the transfer is accepted by the mempool — a failed submit
-//! never consumes the recipient's cooldown.
+//! never consumes the recipient's cooldown. Writers serialise
+//! through `FaucetLock` (ADR-118): the CLI holds an exclusive
+//! `flock` on `faucet-state.txt.lock` across load → decide →
+//! submit → record → save, so two concurrent drips can never
+//! both pass `decide` against the same state.
 
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
 /// Default drip size, in test tokens.
@@ -65,7 +70,91 @@ pub struct FaucetState {
     pub drips: Vec<Drip>,
 }
 
-/// Faucet failures.
+/// Faucet state lock file name inside the data directory.
+pub const FAUCET_LOCK_NAME: &str = "faucet-state.txt.lock";
+
+/// An exclusive advisory file lock (`flock(2)`) on the faucet
+/// state, held across load → decide → submit → record → save
+/// (ADR-118).
+///
+/// Two `sicash-node faucet` processes — the faucet service plus
+/// a manual operator drip, or two service requests racing — must
+/// never interleave that sequence: both could `decide` OK
+/// against the same state and both drip, breaking the
+/// per-address cooldown and the daily cap. `save` alone is
+/// atomic (temp file + rename) but atomicity is not
+/// serialisation — the check-then-record window is the race, so
+/// the lock, not the rename, closes it.
+///
+/// The lock is advisory and local to one machine: it serialises
+/// writers that share this data directory, which is exactly the
+/// faucet service's deployment (one datadir, one faucet key).
+/// It is released when the guard is dropped — closing the fd
+/// releases a `flock` lock; an explicit `LOCK_UN` is issued
+/// first so the release does not depend on drop order. A
+/// crashed holder releases the lock when the OS closes its fd,
+/// so a dead process can never wedge the faucet.
+pub struct FaucetLock {
+    file: File,
+}
+
+impl FaucetLock {
+    /// Path of the lock file inside a data directory.
+    pub fn path_in(datadir: &Path) -> PathBuf {
+        datadir.join(FAUCET_LOCK_NAME)
+    }
+
+    /// Acquire the lock, blocking until the previous holder
+    /// releases it. Creates the lock file if it does not exist.
+    pub fn acquire(datadir: &Path) -> Result<Self, FaucetError> {
+        match Self::acquire_inner(datadir, false)? {
+            Some(lock) => Ok(lock),
+            None => Err(FaucetError::Io(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "faucet lock unexpectedly unavailable",
+            ))),
+        }
+    }
+
+    /// Try to acquire the lock without blocking. Returns
+    /// `Ok(None)` if another process currently holds it.
+    /// Test-only; the CLI and the service use `acquire`.
+    #[cfg(test)]
+    pub fn try_acquire(datadir: &Path) -> Result<Option<Self>, FaucetError> {
+        Self::acquire_inner(datadir, true)
+    }
+
+    fn acquire_inner(datadir: &Path, nonblocking: bool) -> Result<Option<Self>, FaucetError> {
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .open(Self::path_in(datadir))?;
+        let mut op = libc::LOCK_EX;
+        if nonblocking {
+            op |= libc::LOCK_NB;
+        }
+        // SAFETY: `flock` on a fd we own, with a valid op flag.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), op) };
+        if rc != 0 {
+            let e = std::io::Error::last_os_error();
+            if nonblocking && e.kind() == std::io::ErrorKind::WouldBlock {
+                return Ok(None);
+            }
+            return Err(FaucetError::Io(e));
+        }
+        Ok(Some(Self { file }))
+    }
+}
+
+impl Drop for FaucetLock {
+    fn drop(&mut self) {
+        // SAFETY: `flock` on a fd we own. The result is ignored:
+        // closing the fd releases the lock regardless.
+        unsafe {
+            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
 #[derive(Debug)]
 pub enum FaucetError {
     /// Filesystem failure.
@@ -327,6 +416,50 @@ mod tests {
         assert!(FaucetState::parse("drip aa 5 5 extra\n").is_err());
         // Comments and blank lines are fine.
         assert!(FaucetState::parse("# c\n\ndrip aa 5 5\n").is_ok());
+    }
+
+    #[test]
+    fn lock_is_exclusive_across_handles() {
+        // ADR-118: a second handle cannot take the lock while the
+        // first holds it, and can take it once the first drops.
+        let dir = std::env::temp_dir()
+            .join(format!("sicash-test-faucet-lock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let first = FaucetLock::acquire(&dir).unwrap();
+        assert!(FaucetLock::try_acquire(&dir).unwrap().is_none());
+        drop(first);
+        assert!(FaucetLock::try_acquire(&dir).unwrap().is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decide_record_save_under_lock_roundtrips() {
+        // The guarded sequence, as `cmd_faucet` runs it: lock,
+        // load, decide, record, save — then a second holder sees
+        // the recorded drip and the cooldown applies.
+        let dir = std::env::temp_dir().join(format!(
+            "sicash-test-faucet-lock-seq-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = FaucetState::path_in(&dir);
+        let now = 1_800_000_000;
+        {
+            let _lock = FaucetLock::acquire(&dir).unwrap();
+            let mut s = FaucetState::load(&path).unwrap();
+            assert!(s.decide(&addr("aa"), 1_000, now).is_ok());
+            s.record(&addr("aa"), 1_000, now);
+            s.save(&path, now).unwrap();
+        }
+        {
+            let _lock = FaucetLock::acquire(&dir).unwrap();
+            let s = FaucetState::load(&path).unwrap();
+            assert!(s.decide(&addr("aa"), 1_000, now + 1).is_err());
+            assert!(s.decide(&addr("bb"), 1_000, now + 1).is_ok());
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

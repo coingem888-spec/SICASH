@@ -1,0 +1,51 @@
+# SICASH testnet faucet service (ADR-118) — systemd unit for the
+# Oracle bootstrap host (147.5.119.52).
+#
+# DEPLOY ONLY — this file is not installed by any task in the
+# repo. Deploy steps (operator, needs Boss's approval):
+#   1. Copy scripts/faucet-server.py to /home/ubuntu/faucet-server.py
+#      (the Part J binary already lives at /home/ubuntu/sicash-node;
+#      no repo checkout exists on the host, so the script is
+#      deployed as a single file next to the binary).
+#   2. Copy this file to /etc/systemd/system/faucet-server.service,
+#      then: sudo systemctl daemon-reload
+#              sudo systemctl enable --now faucet-server
+#   3. Open TCP 8080 in the OCI security list (the operator's
+#      step — the service binds 0.0.0.0:8080 but is unreachable
+#      from outside until the ingress rule exists).
+#   4. Check: curl http://127.0.0.1:8080/health
+#
+# The service talks to the node only over loopback RPC
+# (127.0.0.1:9443) and the CLI reads faucet_key from the
+# bootstrap datadir (mode 0600, user ubuntu). The per-IP count
+# file lives at /home/ubuntu/faucet-ip-counts.json.
+#
+# MemoryMax=100M: the host is thin (952 MB RAM, ~223 MB
+# available at audit time) and the service is plain Python
+# stdlib — it must never grow into the node's memory.
+[Unit]
+Description=SICASH testnet faucet service (Part J, ADR-118)
+After=network-online.target sicash-node.service
+Wants=network-online.target
+Requires=sicash-node.service
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu
+ExecStart=/usr/bin/python3 /home/ubuntu/faucet-server.py \
+  --host 0.0.0.0 --port 8080 \
+  --cli /home/ubuntu/sicash-node \
+  --datadir /home/ubuntu/sicash-partj-bootstrap \
+  --rpc 127.0.0.1:9443 \
+  --faucet-address 222b4d2b8d62eff13c8fe09b6aa257ead19a0f37cbda727c242c819d9b9ed98d \
+  --chain-id 6001401926297059338 \
+  --ip-state /home/ubuntu/faucet-ip-counts.json
+Restart=on-failure
+RestartSec=5
+MemoryMax=100M
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

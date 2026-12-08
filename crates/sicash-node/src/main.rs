@@ -1006,7 +1006,14 @@ fn cmd_transfer(args: &[String]) -> Result<(), CmdError> {
 /// signed transfer through the RPC — the same path any
 /// operator uses — and is recorded in `faucet-state.txt` only
 /// after the mempool accepts it, so a failed submit never
-/// consumes the recipient's cooldown.
+/// consumes the recipient's cooldown. The whole load → decide
+/// → submit → record → save sequence runs under the exclusive
+/// faucet file lock (ADR-118), so concurrent drips — the
+/// faucet service plus a manual operator drip — serialise
+/// instead of both passing `decide` against the same state.
+/// No `--json` flag: `sign_and_submit` already prints
+/// `tx_hash: <hex>` and `status: <…>` lines (ADR-118), which
+/// the faucet service parses.
 fn cmd_faucet(args: &[String]) -> Result<(), CmdError> {
     let flags = signing_flags(args, &["to", "amount"])?;
     let datadir = signing_datadir(&flags)?;
@@ -1022,6 +1029,11 @@ fn cmd_faucet(args: &[String]) -> Result<(), CmdError> {
     };
     let key_file = flag(&flags, "key-file").unwrap_or("faucet_key");
     let state_path = faucet::FaucetState::path_in(&datadir);
+    // ADR-118: hold the exclusive faucet lock from here until
+    // the function returns, so load → decide → submit →
+    // record → save is one serialised sequence across processes.
+    let _faucet_lock = faucet::FaucetLock::acquire(&datadir)
+        .map_err(|e| CmdError::Failure(format!("faucet lock: {e}")))?;
     let mut state = faucet::FaucetState::load(&state_path)
         .map_err(|e| CmdError::Failure(format!("faucet state: {e}")))?;
     let now = node::unix_now();

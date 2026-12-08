@@ -1,10 +1,18 @@
-# The testnet faucet (Phase 9, ADR-046)
+# The testnet faucet (Phase 9, ADR-046; service in ADR-118)
 
 The faucet hands out **TEST tokens only** — worthless by
 design — so new operators can bond stake and transact without
 asking anyone for funds. It is not a service and not a
 protocol feature: it is a CLI command that signs an ordinary
 transfer from a dedicated faucet key.
+
+**Self-serve:** outside agents can now drip without an
+operator, through the faucet service — `POST /drip` on
+`http://147.5.119.52:8080` (once deployed). See
+FAUCET-SERVICE.md for the endpoint, the extra per-IP limit
+(5/IP/day), and the deploy status. Everything below still
+applies: the service is a front-end over this CLI, and the
+CLI enforces every limit in this document.
 
 ## How it works
 
@@ -96,6 +104,15 @@ the drip; the transfer settles like any other transaction
   accept that the limits are per-operator, not global. (A
   global on-chain limit would make the faucet a protocol
   rule; that is explicitly not done — ADR-046.)
+- **Single writer (ADR-118).** The CLI holds an exclusive
+  `flock` on `faucet-state.txt.lock` across load → decide →
+  submit → record → save, so the faucet service and a manual
+  operator drip serialise instead of racing: two concurrent
+  drips can never both pass the checks against the same
+  state. The lock is local to one machine — it does not
+  protect two state files on two machines, which is the rule
+  above. Do not run a second service against the same
+  datadir; one service, one CLI, one state file.
 - **The faucet key is a hot key by necessity.** It signs
   unattended. Its only power is spending the faucet balance
   — test tokens, worthless — but keep it on a machine you

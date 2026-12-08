@@ -157,8 +157,21 @@ information as a file (`height`, `state_root`, `peers`,
 
 Running a node does not make you a validator. To validate:
 
-1. Get test tokens from the faucet (FAUCET.md) or from
-   another operator.
+1. Get test tokens from the faucet service — no operator
+   needed (FAUCET-SERVICE.md):
+
+   ```sh
+   curl -s -X POST http://147.5.119.52:8080/drip \
+     -H 'Content-Type: application/json' \
+     -d '{"address": "<your node-key address>"}'
+   ```
+
+   The service drips a fixed 1,000 TEST to the address you
+   give (your node-key address from `init` step 2, if you
+   want to bond with it). One drip per address per 24 h, at
+   most 5 drips per IP per day. If the service is not up
+   yet, ask an operator for a manual drip (FAUCET.md), or
+   get tokens from another operator.
 2. Bond stake. Bonding is a transaction signed with your
    node key — use the `bond` CLI (Phase 10, ADR-051):
 
@@ -285,7 +298,15 @@ bonded stake, destroyed).
   080) and implemented in the Phase 12 node, which this
   testnet runs — but B4 (SWU standard) is still open and
   gates mainnet issuance, and there has been no independent
-  review. PoW mining is not live on this testnet: the block
-  reward amount/source is undecided and there is no mining-
-  mode state machine yet. The testnet exists to exercise the
+  review. **PoW mining IS live on this testnet (Part J,
+  ADR-089/Phase 13):** the block reward is 5 SICASH per
+  block, credited to the proposer's bonded stake, taken from
+  the daily pool, PoW phase only — it stops at the PoS
+  transition. Mining is on by default in PoW mode
+  (`run` mines unless `--no-mine`); any node with a valid
+  PoW solution may propose, and a winning block makes its
+  proposer a validator with 5 bonded stake. Note the reward
+  is bonded, never spendable: mining alone never gives you
+  tokens to transfer or bond with — for spendable tokens
+  use the faucet (§6). The testnet exists to exercise the
   code, not to pre-distribute mainnet value.

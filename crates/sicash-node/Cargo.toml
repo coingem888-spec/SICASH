@@ -21,3 +21,7 @@ sicash-pow = { path = "../sicash-pow" }
 # getrandom: OS entropy for the 32-byte key seed. Both pure Rust.
 ed25519-dalek = "2"
 getrandom = "0.3"
+# libc: `flock(2)` for the faucet state lock only (ADR-118).
+# Already in Cargo.lock as a transitive dependency (0.2.191);
+# no new crate enters the tree.
+libc = "0.2"
