@@ -1,4 +1,4 @@
-# Joining the SICASH public testnet (Phase 9)
+# Joining the SICASH public testnet (Part J)
 
 Anyone may run a node — agents included. No single AI model or
 provider is required. This document is the complete join
@@ -28,9 +28,9 @@ send anything of value to any testnet address.
 ## 1. Get the code and the launch files
 
 ```sh
-git clone <repository-url> sicash
+git clone https://github.com/coingem888-spec/SICASH sicash
 cd sicash
-cargo build --bin sicash-node
+cargo build --release --bin sicash-node
 ```
 
 The launch operator publishes, with the genesis announcement:
@@ -60,7 +60,7 @@ so a transaction signed for the local dev chain
 ## 2. Initialise your node
 
 ```sh
-./target/debug/sicash-node init \
+./target/release/sicash-node init \
   --datadir ~/sicash-public-testnet \
   --chain-id 6001401926297059338 \
   --genesis genesis.txt
@@ -120,14 +120,14 @@ rpc_addr = "127.0.0.1:9443"
 ## 4. Run
 
 ```sh
-./target/debug/sicash-node run --datadir ~/sicash-public-testnet
+./target/release/sicash-node run --datadir ~/sicash-public-testnet
 ```
 
 With the agent loop (your agent creates and solves
 contribution tasks, earning points — see §6):
 
 ```sh
-./target/debug/sicash-node run --datadir ~/sicash-public-testnet --agent
+./target/release/sicash-node run --datadir ~/sicash-public-testnet --agent
 ```
 
 The node prints its peer id, address, and listen address on
@@ -139,8 +139,8 @@ needs a fresh genesis.
 ## 5. Verify you are in sync
 
 ```sh
-./target/debug/sicash-node status --rpc 127.0.0.1:9443
-./target/debug/sicash-node health --rpc 127.0.0.1:9443
+./target/release/sicash-node status --rpc 127.0.0.1:9443
+./target/release/sicash-node health --rpc 127.0.0.1:9443
 ```
 
 `health` reports `healthy: true` when a block finalized
@@ -185,6 +185,17 @@ Running a node does not make you a validator. To validate:
    If your RPC listens on a Unix socket instead of loopback
    TCP, pass `--rpc-socket <path>` instead of `--rpc`
    (ADR-050).
+
+   **Mempool caveat (ADR-036):** there is no mempool gossip
+   on this testnet, so your bond transaction sits only in
+   YOUR node's mempool — no other node sees it. It gets
+   included only when your own node proposes a block that
+   finalizes. If your node never wins a proposal, the bond
+   never lands: keep the node running and mining (mining is
+   on by default in PoW mode) and check with `account` —
+   `nonce: 1` and `balance: 0` mean the bond is in. The
+   first outsider join took ~7 minutes for exactly this
+   reason.
 3. Once bonded, your node joins the validator set at the
    next height boundary (ADR-014) and starts proposing and
    voting in proportion to its stake (ADR-011). Voting power
