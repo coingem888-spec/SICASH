@@ -1,0 +1,46 @@
+# SICASH local block explorer (ADR-121) — systemd unit.
+#
+# LOCAL-ONLY TOOL. The explorer binds 127.0.0.1:8081 and
+# refuses non-loopback binds. Do NOT open any firewall /
+# security-list port for it, and do NOT put it behind a
+# public reverse proxy: the node RPC behind it has no
+# authentication (ADR-033/044), and a public explorer is a
+# separate security/hosting decision (ADR-121), not a
+# deployment step.
+#
+# This file is provided for completeness. On the operator's
+# VM the explorer + query node are kept alive by
+# ~/workspace/sicash-explorer-node/start.sh (cron upkeep)
+# instead of systemd. If you do install this unit on a host
+# that runs a query node:
+#   1. Copy scripts/explorer-server.py next to the query
+#      node's binary (e.g. /home/ubuntu/explorer-server.py).
+#   2. Adjust ExecStart paths and the --rpc port to that
+#      node's RPC address.
+#   3. Copy this file to /etc/systemd/system/, then:
+#        sudo systemctl daemon-reload
+#        sudo systemctl enable --now explorer-server
+#   4. Check: curl http://127.0.0.1:8081/api/status
+#
+# MemoryMax=100M: plain Python stdlib proxying small JSON;
+# it must never grow into the node's memory.
+[Unit]
+Description=SICASH local block explorer (Part J, ADR-121)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu
+ExecStart=/usr/bin/python3 /home/ubuntu/explorer-server.py \
+  --bind 127.0.0.1 --port 8081 \
+  --rpc 127.0.0.1:9450
+Restart=on-failure
+RestartSec=5
+MemoryMax=100M
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

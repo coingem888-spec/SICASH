@@ -48,7 +48,10 @@
 //! - Queries read a snapshot of the finalized state (updated
 //!   after every finalized block). They never see unfinalized
 //!   mempool state except through the `pending` count in
-//!   `get_account`.
+//!   `get_account` and the pending branch of `get_tx`. The
+//!   snapshot also carries the finalized blocks themselves
+//!   (extended by the node loop after every finalized block),
+//!   which is what `get_tx` / `get_block` scan.
 //!
 //! # Methods
 //!
@@ -74,6 +77,19 @@
 //!   public key, bonded/unbonding stake (decimal strings),
 //!   unbonding maturity epoch, bonded epoch, derived status
 //!   (Phase 10, ADR-051).
+//! - `get_tx` `{hash}` — look up a transaction by its
+//!   signed-transaction hash: `found`, and when found its
+//!   `status` (`finalized` with block height/hash/index, or
+//!   `pending` when it is only in this node's mempool), kind,
+//!   sender, nonce, and the kind's fields. An unknown hash is
+//!   `found: false`, not an error (like `get_account`'s
+//!   `exists`). The finalized branch is a linear scan over the
+//!   snapshot's blocks — there is no transaction index yet
+//!   (ADR-120); at testnet scale (thousands of mostly-empty
+//!   blocks) the scan is milliseconds.
+//! - `get_block` `{height}` or `{hash}` — a finalized block's
+//!   header fields plus its transaction hashes. Unknown
+//!   height/hash is `found: false`, not an error.
 //! - `agent_status` — the agent runtime's counters and last
 //!   action (error when the agent loop is not enabled).
 
@@ -85,9 +101,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use sicash_consensus::FinalizedBlock;
 use sicash_core::{
-    from_hex, to_hex, Address, ClaimRecord, Hash, SignedTransaction, State, TaskParams, TaskRecord,
-    TaskStatus, ValidatorStatus, TARGET_SOLUTIONS_PER_EPOCH,
+    from_hex, to_hex, Address, BridgeOp, ClaimRecord, DisputeReason, Hash, SignedTransaction,
+    State, TaskParams, TaskRecord, TaskStatus, TxBody, ValidatorStatus, VcrOp,
+    TARGET_SOLUTIONS_PER_EPOCH,
 };
 use sicash_mempool::Mempool;
 
@@ -104,6 +122,16 @@ use crate::json::Json;
 pub struct SharedView {
     pub state: State,
     pub height: u64,
+    /// Finalized blocks in height order (index = height), the
+    /// snapshot copy of the node loop's finalized list. The
+    /// node loop extends it by the newly finalized tail in
+    /// `refresh_shared_view` — finalized blocks are immutable
+    /// and append-only, so the copy never needs rewriting.
+    /// This is what `get_tx` / `get_block` scan (ADR-120). It
+    /// doubles the in-memory block storage; at testnet scale
+    /// that is a few megabytes, and pruning/indexing is future
+    /// work recorded in ADR-120.
+    pub blocks: Vec<FinalizedBlock>,
     pub peer_count: usize,
     pub agent_status: Option<AgentStatusSnapshot>,
     /// Unix seconds the node process started (Phase 9, ADR-048).
@@ -136,6 +164,7 @@ impl SharedView {
         Self {
             state,
             height: 0,
+            blocks: Vec::new(),
             peer_count: 0,
             agent_status: None,
             started_at_unix: now,
@@ -734,6 +763,103 @@ fn handle_method(method: &str, params: &Json, ctx: &RpcContext) -> Result<Json, 
                 None => Err(format!("unknown validator {}", address.to_hex())),
             }
         }
+        "get_tx" => {
+            // ADR-120: look a transaction up by its
+            // signed-transaction hash — the hash `transfer` /
+            // `bond` / `submit-tx` print. Finalized first (a
+            // linear scan over the snapshot's blocks; there is
+            // no transaction index yet), then this node's
+            // mempool (pending). An unknown hash is
+            // `found: false`, not an error — absence is a
+            // normal answer here, like `get_account`'s
+            // `exists: false`. Note the pending branch is
+            // node-local: there is no mempool gossip
+            // (ADR-036), so a transaction pending on another
+            // node reads as not found here until it finalizes.
+            let hash = hash_param(params, "hash")?;
+            let found = {
+                let view = ctx
+                    .shared
+                    .lock()
+                    .map_err(|_| "shared view lock poisoned".to_string())?;
+                let mut hit = None;
+                for fin in &view.blocks {
+                    if let Some((index, stx)) = fin
+                        .block
+                        .transactions
+                        .iter()
+                        .enumerate()
+                        .find(|(_, stx)| stx.hash() == hash)
+                    {
+                        hit = Some(tx_json(
+                            &hash,
+                            "finalized",
+                            stx,
+                            Some((
+                                fin.block.header.height,
+                                fin.block.header.hash(),
+                                index,
+                            )),
+                        ));
+                        break;
+                    }
+                }
+                hit
+            };
+            if let Some(tx) = found {
+                return Ok(tx);
+            }
+            let pending = {
+                let pool = ctx
+                    .mempool
+                    .lock()
+                    .map_err(|_| "mempool lock poisoned".to_string())?;
+                pool.get(&hash)
+                    .map(|stx| tx_json(&hash, "pending", stx, None))
+            };
+            match pending {
+                Some(tx) => Ok(tx),
+                None => Ok(Json::obj(vec![
+                    ("found", Json::Bool(false)),
+                    ("status", Json::Str("not_found".to_string())),
+                    ("tx_hash", Json::Str(hash.to_hex())),
+                ])),
+            }
+        }
+        "get_block" => {
+            // ADR-120: a finalized block by height or by header
+            // hash — the same snapshot scan as `get_tx`. Give
+            // exactly one of `height` / `hash`. Unknown is
+            // `found: false`, not an error.
+            let by_height = params.get("height").and_then(Json::as_u64);
+            let by_hash = match params.get("hash") {
+                Some(_) => Some(hash_param(params, "hash")?),
+                None => None,
+            };
+            let view = ctx
+                .shared
+                .lock()
+                .map_err(|_| "shared view lock poisoned".to_string())?;
+            let fin = match (by_height, by_hash) {
+                (Some(height), None) => view
+                    .blocks
+                    .get(height as usize)
+                    .filter(|fin| fin.block.header.height == height),
+                (None, Some(hash)) => view
+                    .blocks
+                    .iter()
+                    .find(|fin| fin.block.header.hash() == hash),
+                _ => {
+                    return Err(
+                        "get_block requires exactly one of 'height' or 'hash'".to_string()
+                    )
+                }
+            };
+            match fin {
+                Some(fin) => Ok(block_json(fin)),
+                None => Ok(Json::obj(vec![("found", Json::Bool(false))])),
+            }
+        }
         "health" => {
             // Phase 9 (ADR-048): operator health, for the
             // testnet monitoring checklist (docs/testnet/
@@ -924,6 +1050,184 @@ fn claim_json(claim: &ClaimRecord) -> Json {
                 Some(e) => Json::Num(e as i64),
                 None => Json::Null,
             },
+        ),
+    ])
+}
+
+/// The `get_tx` result for one found transaction (ADR-120).
+/// `status` is `finalized` (with `block` = height, block hash,
+/// index in the block) or `pending` (mempool only, no block).
+/// Amounts are decimal strings, like balances everywhere else
+/// in this RPC. Kind names match the CLI command names
+/// (`transfer`, `bond`, `task-create`, …) so the output of
+/// `sicash-node tx` reads in the same vocabulary as the
+/// commands that created the transaction.
+fn tx_json(
+    hash: &Hash,
+    status: &str,
+    stx: &SignedTransaction,
+    block: Option<(u64, Hash, usize)>,
+) -> Json {
+    let tx = &stx.tx;
+    let mut fields = vec![
+        ("found", Json::Bool(true)),
+        ("status", Json::Str(status.to_string())),
+        ("tx_hash", Json::Str(hash.to_hex())),
+        ("sender", Json::Str(tx.sender.to_hex())),
+        ("nonce", Json::Num(tx.nonce as i64)),
+        ("memo", Json::Str(to_hex(&tx.memo))),
+    ];
+    if let Some((height, block_hash, index)) = block {
+        fields.push(("block_height", Json::Num(height as i64)));
+        fields.push(("block_hash", Json::Str(block_hash.to_hex())));
+        fields.push(("tx_index", Json::Num(index as i64)));
+    }
+    match &tx.body {
+        TxBody::Transfer { recipient, amount } => {
+            fields.push(("kind", Json::Str("transfer".to_string())));
+            fields.push(("recipient", Json::Str(recipient.to_hex())));
+            fields.push(("amount", Json::Str(amount.0.to_string())));
+        }
+        TxBody::Bond { pubkey, amount } => {
+            fields.push(("kind", Json::Str("bond".to_string())));
+            fields.push(("pubkey", Json::Str(to_hex(pubkey))));
+            fields.push(("amount", Json::Str(amount.0.to_string())));
+        }
+        TxBody::Vcr(VcrOp::TaskCreate { spec }) => {
+            fields.push(("kind", Json::Str("task-create".to_string())));
+            fields.push(("task_kind", Json::Str(spec.kind().name().to_string())));
+            fields.push(("params", task_params_json(&spec.params)));
+        }
+        TxBody::Vcr(VcrOp::ClaimSubmit { task_id, evidence }) => {
+            fields.push(("kind", Json::Str("claim-submit".to_string())));
+            fields.push(("task_id", Json::Str(task_id.to_hex())));
+            fields.push(("evidence", Json::Str(to_hex(evidence))));
+        }
+        TxBody::Vcr(VcrOp::ClaimVerify { claim_id }) => {
+            fields.push(("kind", Json::Str("claim-verify".to_string())));
+            fields.push(("claim_id", Json::Str(claim_id.to_hex())));
+        }
+        TxBody::Vcr(VcrOp::ClaimDispute { claim_id, reason }) => {
+            fields.push(("kind", Json::Str("claim-dispute".to_string())));
+            fields.push(("claim_id", Json::Str(claim_id.to_hex())));
+            fields.push((
+                "reason",
+                Json::Str(
+                    match reason {
+                        DisputeReason::Reverification => "reverification",
+                        DisputeReason::CopiedEvidence => "copied",
+                    }
+                    .to_string(),
+                ),
+            ));
+        }
+        TxBody::Bridge(BridgeOp::Lock {
+            src_chain_id,
+            dest_chain_id,
+            recipient,
+            amount,
+        }) => {
+            fields.push(("kind", Json::Str("bridge-lock".to_string())));
+            fields.push(("src_chain_id", Json::Num(*src_chain_id as i64)));
+            fields.push(("dest_chain_id", Json::Num(*dest_chain_id as i64)));
+            fields.push(("recipient", Json::Str(recipient.to_hex())));
+            fields.push(("amount", Json::Str(amount.0.to_string())));
+        }
+        TxBody::Bridge(BridgeOp::Burn {
+            src_chain_id,
+            dest_chain_id,
+            recipient,
+            amount,
+        }) => {
+            fields.push(("kind", Json::Str("bridge-burn".to_string())));
+            fields.push(("src_chain_id", Json::Num(*src_chain_id as i64)));
+            fields.push(("dest_chain_id", Json::Num(*dest_chain_id as i64)));
+            fields.push(("recipient", Json::Str(recipient.to_hex())));
+            fields.push(("amount", Json::Str(amount.0.to_string())));
+        }
+        TxBody::Bridge(BridgeOp::Mint {
+            message,
+            source_header,
+            source_tx,
+            ..
+        }) => {
+            fields.push(("kind", Json::Str("bridge-mint".to_string())));
+            fields.push(("src_chain_id", Json::Num(message.src_chain_id as i64)));
+            fields.push(("dest_chain_id", Json::Num(message.dest_chain_id as i64)));
+            fields.push(("recipient", Json::Str(message.recipient.to_hex())));
+            fields.push(("amount", Json::Str(message.amount.0.to_string())));
+            fields.push((
+                "source_block_height",
+                Json::Num(source_header.height as i64),
+            ));
+            fields.push((
+                "source_block_hash",
+                Json::Str(source_header.hash().to_hex()),
+            ));
+            fields.push(("source_tx_hash", Json::Str(source_tx.hash().to_hex())));
+        }
+        TxBody::Bridge(BridgeOp::Release {
+            message,
+            source_header,
+            source_tx,
+            ..
+        }) => {
+            fields.push(("kind", Json::Str("bridge-release".to_string())));
+            fields.push(("src_chain_id", Json::Num(message.src_chain_id as i64)));
+            fields.push(("dest_chain_id", Json::Num(message.dest_chain_id as i64)));
+            fields.push(("recipient", Json::Str(message.recipient.to_hex())));
+            fields.push(("amount", Json::Str(message.amount.0.to_string())));
+            fields.push((
+                "source_block_height",
+                Json::Num(source_header.height as i64),
+            ));
+            fields.push((
+                "source_block_hash",
+                Json::Str(source_header.hash().to_hex()),
+            ));
+            fields.push(("source_tx_hash", Json::Str(source_tx.hash().to_hex())));
+        }
+        TxBody::Bridge(BridgeOp::SetUpdate {
+            src_chain_id,
+            header,
+            ..
+        }) => {
+            fields.push(("kind", Json::Str("bridge-set-update".to_string())));
+            fields.push(("src_chain_id", Json::Num(*src_chain_id as i64)));
+            fields.push(("source_block_height", Json::Num(header.height as i64)));
+            fields.push(("source_block_hash", Json::Str(header.hash().to_hex())));
+        }
+    }
+    Json::obj(fields)
+}
+
+/// The `get_block` result for one finalized block (ADR-120):
+/// header fields plus the transaction hashes in block order
+/// (each one is then a `get_tx` lookup away).
+fn block_json(fin: &FinalizedBlock) -> Json {
+    let header = &fin.block.header;
+    Json::obj(vec![
+        ("found", Json::Bool(true)),
+        ("height", Json::Num(header.height as i64)),
+        ("hash", Json::Str(header.hash().to_hex())),
+        ("prev_hash", Json::Str(header.prev_hash.to_hex())),
+        ("state_root", Json::Str(header.state_root.to_hex())),
+        ("tx_root", Json::Str(header.tx_root.to_hex())),
+        ("timestamp", Json::Num(header.timestamp as i64)),
+        ("proposer", Json::Str(header.proposer.to_hex())),
+        (
+            "tx_count",
+            Json::Num(fin.block.transactions.len() as i64),
+        ),
+        (
+            "tx_hashes",
+            Json::Arr(
+                fin.block
+                    .transactions
+                    .iter()
+                    .map(|stx| Json::Str(stx.hash().to_hex()))
+                    .collect(),
+            ),
         ),
     ])
 }
@@ -1413,5 +1717,247 @@ mod tests {
         assert!(refused.is_err());
         assert!(refused.unwrap_err().to_string().contains("already in use"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A finalized block at `height` carrying `txs`, for the
+    /// ADR-120 lookup tests. The header fields other than
+    /// height/tx_root are inert: the lookup never applies the
+    /// block, it only reads it.
+    fn fin_block(height: u64, txs: Vec<SignedTransaction>) -> FinalizedBlock {
+        use sicash_core::{Block, BlockHeader, PROTOCOL_VERSION};
+        let ka = SigningKey::from_bytes(&[0x11; 32]);
+        let pubkey = ka.verifying_key().to_bytes();
+        FinalizedBlock {
+            block: Block {
+                header: BlockHeader {
+                    protocol_version: PROTOCOL_VERSION,
+                    chain_id: DEV_CHAIN_ID,
+                    height,
+                    prev_hash: Hash::zero(),
+                    tx_root: Block::compute_tx_root(&txs),
+                    state_root: Hash::zero(),
+                    timestamp: 1_800_000_000 + height,
+                    proposer: Address::from_pubkey(&pubkey),
+                    proposer_pubkey: pubkey,
+                    nonce: 0,
+                    target: [0xFF; 32],
+                },
+                transactions: txs,
+            },
+            precommits: vec![],
+            evidence: vec![],
+        }
+    }
+
+    #[test]
+    fn get_tx_finalized_pending_and_unknown() {
+        // ADR-120: a transaction in a finalized block reports
+        // its block; one only in the mempool reports pending;
+        // an unknown hash is found=false, not an error.
+        let ctx = test_ctx();
+        let ka = SigningKey::from_bytes(&[0x11; 32]);
+        let addr = Address::from_pubkey(&ka.verifying_key().to_bytes());
+        let other = Address::from_pubkey(&[0x22; 32]);
+        let transfer = SignedTransaction::sign(
+            DEV_CHAIN_ID,
+            Transaction {
+                sender: addr,
+                nonce: 0,
+                memo: Vec::new(),
+                body: TxBody::Transfer {
+                    recipient: other,
+                    amount: Amount(100),
+                },
+            },
+            &ka,
+        );
+        let bond = SignedTransaction::sign(
+            DEV_CHAIN_ID,
+            Transaction {
+                sender: addr,
+                nonce: 1,
+                memo: Vec::new(),
+                body: TxBody::Bond {
+                    pubkey: ka.verifying_key().to_bytes(),
+                    amount: Amount(1_000),
+                },
+            },
+            &ka,
+        );
+        let block = fin_block(1, vec![transfer.clone(), bond.clone()]);
+        let block_hash = block.block.header.hash();
+        {
+            let mut view = ctx.shared.lock().unwrap();
+            view.blocks = vec![fin_block(0, vec![]), block];
+            view.height = 1;
+        }
+        // Finalized transfer, index 0.
+        let tx = ok(call(
+            &ctx,
+            "get_tx",
+            Json::obj(vec![("hash", Json::Str(transfer.hash().to_hex()))]),
+        ));
+        assert_eq!(tx.get("found").and_then(Json::as_bool), Some(true));
+        assert_eq!(tx.get("status").and_then(Json::as_str), Some("finalized"));
+        assert_eq!(tx.get("kind").and_then(Json::as_str), Some("transfer"));
+        assert_eq!(
+            tx.get("sender").and_then(Json::as_str),
+            Some(addr.to_hex()).as_deref()
+        );
+        assert_eq!(
+            tx.get("recipient").and_then(Json::as_str),
+            Some(other.to_hex()).as_deref()
+        );
+        assert_eq!(tx.get("amount").and_then(Json::as_str), Some("100"));
+        assert_eq!(tx.get("nonce").and_then(Json::as_u64), Some(0));
+        assert_eq!(tx.get("block_height").and_then(Json::as_u64), Some(1));
+        assert_eq!(
+            tx.get("block_hash").and_then(Json::as_str),
+            Some(block_hash.to_hex()).as_deref()
+        );
+        assert_eq!(tx.get("tx_index").and_then(Json::as_u64), Some(0));
+        // Finalized bond, index 1.
+        let tx = ok(call(
+            &ctx,
+            "get_tx",
+            Json::obj(vec![("hash", Json::Str(bond.hash().to_hex()))]),
+        ));
+        assert_eq!(tx.get("kind").and_then(Json::as_str), Some("bond"));
+        assert_eq!(tx.get("amount").and_then(Json::as_str), Some("1000"));
+        assert_eq!(tx.get("tx_index").and_then(Json::as_u64), Some(1));
+        // Unknown hash: found=false, not an error.
+        let tx = ok(call(
+            &ctx,
+            "get_tx",
+            Json::obj(vec![("hash", Json::Str(Hash::zero().to_hex()))]),
+        ));
+        assert_eq!(tx.get("found").and_then(Json::as_bool), Some(false));
+        assert_eq!(tx.get("status").and_then(Json::as_str), Some("not_found"));
+        // Pending: submit a fresh transfer (the snapshot state
+        // nonce is still 0 — the fake block above was never
+        // applied to it) and look it up before it finalizes.
+        let pending = SignedTransaction::sign(
+            DEV_CHAIN_ID,
+            Transaction {
+                sender: addr,
+                nonce: 0,
+                memo: Vec::new(),
+                body: TxBody::Transfer {
+                    recipient: other,
+                    amount: Amount(55),
+                },
+            },
+            &ka,
+        );
+        let submitted = ok(call(
+            &ctx,
+            "submit_tx",
+            Json::obj(vec![("tx", Json::Str(to_hex(&pending.encode())))]),
+        ));
+        assert_eq!(
+            submitted.get("tx_hash").and_then(Json::as_str),
+            Some(pending.hash().to_hex()).as_deref()
+        );
+        let tx = ok(call(
+            &ctx,
+            "get_tx",
+            Json::obj(vec![("hash", Json::Str(pending.hash().to_hex()))]),
+        ));
+        assert_eq!(tx.get("found").and_then(Json::as_bool), Some(true));
+        assert_eq!(tx.get("status").and_then(Json::as_str), Some("pending"));
+        assert_eq!(tx.get("amount").and_then(Json::as_str), Some("55"));
+        assert!(tx.get("block_height").is_none());
+        // A malformed hash is an error, not a silent not-found.
+        assert!(err(call(
+            &ctx,
+            "get_tx",
+            Json::obj(vec![("hash", Json::Str("zz".to_string()))])
+        ))
+        .contains("not hex"));
+    }
+
+    #[test]
+    fn get_block_by_height_and_hash() {
+        // ADR-120: block lookup by height or header hash;
+        // unknown is found=false; both/neither params error.
+        let ctx = test_ctx();
+        let ka = SigningKey::from_bytes(&[0x11; 32]);
+        let addr = Address::from_pubkey(&ka.verifying_key().to_bytes());
+        let transfer = SignedTransaction::sign(
+            DEV_CHAIN_ID,
+            Transaction {
+                sender: addr,
+                nonce: 0,
+                memo: Vec::new(),
+                body: TxBody::Transfer {
+                    recipient: addr,
+                    amount: Amount(7),
+                },
+            },
+            &ka,
+        );
+        let block = fin_block(1, vec![transfer.clone()]);
+        let block_hash = block.block.header.hash();
+        {
+            let mut view = ctx.shared.lock().unwrap();
+            view.blocks = vec![fin_block(0, vec![]), block];
+            view.height = 1;
+        }
+        let by_height = ok(call(
+            &ctx,
+            "get_block",
+            Json::obj(vec![("height", Json::Num(1))]),
+        ));
+        assert_eq!(by_height.get("found").and_then(Json::as_bool), Some(true));
+        assert_eq!(by_height.get("height").and_then(Json::as_u64), Some(1));
+        assert_eq!(
+            by_height.get("hash").and_then(Json::as_str),
+            Some(block_hash.to_hex()).as_deref()
+        );
+        assert_eq!(by_height.get("tx_count").and_then(Json::as_u64), Some(1));
+        let hashes = by_height.get("tx_hashes").and_then(Json::as_arr).unwrap();
+        assert_eq!(hashes.len(), 1);
+        assert_eq!(
+            hashes[0].as_str(),
+            Some(transfer.hash().to_hex()).as_deref()
+        );
+        let by_hash = ok(call(
+            &ctx,
+            "get_block",
+            Json::obj(vec![("hash", Json::Str(block_hash.to_hex()))]),
+        ));
+        assert_eq!(by_hash.get("height").and_then(Json::as_u64), Some(1));
+        // Genesis (height 0) is a real block with no txs.
+        let genesis = ok(call(
+            &ctx,
+            "get_block",
+            Json::obj(vec![("height", Json::Num(0))]),
+        ));
+        assert_eq!(genesis.get("found").and_then(Json::as_bool), Some(true));
+        assert_eq!(genesis.get("tx_count").and_then(Json::as_u64), Some(0));
+        // Unknown height / hash: found=false, not an error.
+        let missing = ok(call(
+            &ctx,
+            "get_block",
+            Json::obj(vec![("height", Json::Num(99))]),
+        ));
+        assert_eq!(missing.get("found").and_then(Json::as_bool), Some(false));
+        let missing = ok(call(
+            &ctx,
+            "get_block",
+            Json::obj(vec![("hash", Json::Str(Hash::zero().to_hex()))]),
+        ));
+        assert_eq!(missing.get("found").and_then(Json::as_bool), Some(false));
+        // Exactly one of height/hash.
+        assert!(err(call(&ctx, "get_block", Json::Obj(vec![]))).contains("exactly one"));
+        assert!(err(call(
+            &ctx,
+            "get_block",
+            Json::obj(vec![
+                ("height", Json::Num(1)),
+                ("hash", Json::Str(block_hash.to_hex())),
+            ])
+        ))
+        .contains("exactly one"));
     }
 }

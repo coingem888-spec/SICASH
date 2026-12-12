@@ -1169,6 +1169,19 @@ impl RealNode {
             }
             view.state = self.state.clone();
             view.height = height;
+            // ADR-120: keep the snapshot's finalized blocks in
+            // step for the `get_tx` / `get_block` scans. The
+            // finalized list is append-only, so only the new
+            // tail is cloned; the wholesale replace is a
+            // defensive fallback that should never trigger
+            // (nothing ever truncates or rewrites finalized
+            // blocks).
+            if view.blocks.len() < self.finalized.len() {
+                let tail = &self.finalized[view.blocks.len()..];
+                view.blocks.extend(tail.iter().cloned());
+            } else if view.blocks.len() > self.finalized.len() {
+                view.blocks = self.finalized.clone();
+            }
             view.peer_count = self.net.connected_peers().len();
             view.agent_status = self.agent.as_ref().map(|a| a.status_snapshot(&self.state));
         }

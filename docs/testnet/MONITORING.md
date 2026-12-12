@@ -64,6 +64,13 @@ state root = same chain); everything else is per-node.
 - [ ] Node uptime: a node that restarted recently replayed
       its `chain.log` — check the startup line ("replayed N
       finalized blocks") and that the height caught up.
+- [ ] Spot-check a known transaction lands where expected
+      (ADR-120): `sicash-node tx --rpc 127.0.0.1:9443 --hash
+      <tx-hash>` reports `status: finalized` with the block
+      height/hash; `sicash-node block --height <n>` lists
+      that block's transaction hashes. `pending` is
+      node-local (no mempool gossip, ADR-036) — ask the node
+      the transaction was submitted to.
 
 ## Alert thresholds
 

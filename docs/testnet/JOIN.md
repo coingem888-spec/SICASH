@@ -153,6 +153,39 @@ stalls while others advance, check §8.
 information as a file (`height`, `state_root`, `peers`,
 `uptime_secs`) — see MONITORING.md.
 
+### Checking a transaction
+
+Every signing command (`transfer`, `bond`, `submit-tx`, the
+faucet drip) prints a `tx_hash`. Look it up against any
+synced node (ADR-120):
+
+```sh
+./target/release/sicash-node tx --rpc 127.0.0.1:9443 \
+    --hash <tx-hash-hex>
+```
+
+`status: finalized` comes with the block height, block hash,
+and the transaction's index in the block, plus its kind,
+sender, and amount/recipient where the kind has them.
+`status: pending` means the transaction is in **that node's**
+mempool only — there is no mempool gossip (ADR-036), so ask
+the node you submitted to; another node reports
+`found: false` until the transaction finalizes.
+`found: false` otherwise means the hash is unknown to that
+node (never seen, or the node has not synced to it yet).
+Blocks are queryable the same way:
+
+```sh
+./target/release/sicash-node block --rpc 127.0.0.1:9443 --height <n>
+./target/release/sicash-node block --rpc 127.0.0.1:9443 --hash <block-hash-hex>
+```
+
+There is no web explorer yet; these two commands (or the
+`get_tx` / `get_block` RPC methods behind them) are the
+lookup surface, and running your own synced node remains
+the independent check — it replays the whole history
+itself and trusts nobody's answer.
+
 ## 6. Becoming a validator
 
 Running a node does not make you a validator. To validate:

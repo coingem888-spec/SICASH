@@ -187,6 +187,20 @@ impl Mempool {
         self.by_hash.contains(tx_hash)
     }
 
+    /// The pooled transaction with this signed-transaction hash,
+    /// if present. A linear scan over the pool (bounded by
+    /// `max_txs`); used by the RPC transaction lookup to report
+    /// a pending transaction's fields, not just its existence.
+    pub fn get(&self, tx_hash: &Hash) -> Option<&SignedTransaction> {
+        if !self.by_hash.contains(tx_hash) {
+            return None;
+        }
+        self.entries
+            .iter()
+            .find(|e| e.stx.hash() == *tx_hash)
+            .map(|e| &e.stx)
+    }
+
     /// How many pooled transactions the sender has (used by the
     /// agent runtime to compute its next nonce: the state nonce
     /// plus the transactions it already has pending).

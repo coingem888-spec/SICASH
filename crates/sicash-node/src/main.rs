@@ -166,6 +166,8 @@ fn print_usage() {
          \x20   sicash-node task --rpc <addr> --id <hex>\n\
          \x20   sicash-node task-list --rpc <addr> [--status open|closed]\n\
          \x20   sicash-node claim --rpc <addr> --id <hex>\n\
+         \x20   sicash-node tx --rpc <addr> --hash <hex>\n\
+         \x20   sicash-node block --rpc <addr> (--height <n> | --hash <hex>)\n\
          \x20   sicash-node agent status --rpc <addr>\n\
          \x20   Every --rpc command also accepts --rpc-socket <path>\n\
          \x20   (Unix-socket RPC, ADR-050); giving both is refused.\n\
@@ -407,6 +409,20 @@ fn main() -> ExitCode {
             }
         },
         Some("claim") => match cmd_claim(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("tx") => match cmd_tx(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("block") => match cmd_block(&args[1..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("error: {e}");
@@ -2039,6 +2055,167 @@ fn cmd_account(args: &[String]) -> Result<(), CmdError> {
             .map(|n| n.to_string())
             .unwrap_or_else(|| "?".to_string()),
     );
+    Ok(())
+}
+
+/// `tx`: look a transaction up by the hash the signing
+/// commands print (ADR-120). Plain text, like `account`: an
+/// unknown hash prints `found: false` and still succeeds —
+/// absence is an answer, not an error. `pending` means the
+/// transaction is in THIS node's mempool only (no mempool
+/// gossip, ADR-036); `finalized` carries the block it landed
+/// in.
+fn cmd_tx(args: &[String]) -> Result<(), CmdError> {
+    let flags = parse_flags(args, &["rpc", "rpc-socket", "hash"])?;
+    let rpc = rpc_target(&flags)?;
+    let hash = flag(&flags, "hash")
+        .ok_or_else(|| CmdError::Usage("tx requires --hash <hex>".to_string()))?;
+    let hash = Hash(parse_hex32(hash, "tx hash")?);
+    let tx = rpc_call_target(
+        &rpc,
+        "get_tx",
+        Json::obj(vec![("hash", Json::Str(hash.to_hex()))]),
+    )
+    .map_err(CmdError::Failure)?;
+    print_kv("tx_hash", &hash.to_hex());
+    print_kv(
+        "found",
+        &tx.get("found")
+            .and_then(Json::as_bool)
+            .map(|b| b.to_string())
+            .unwrap_or_else(|| "?".to_string()),
+    );
+    print_kv("status", tx.get("status").and_then(Json::as_str).unwrap_or("?"));
+    if tx.get("found").and_then(Json::as_bool) != Some(true) {
+        return Ok(());
+    }
+    // Fixed print order; a key the kind does not carry is
+    // simply absent from the result and skipped.
+    for key in [
+        "kind",
+        "sender",
+        "recipient",
+        "amount",
+        "pubkey",
+        "task_kind",
+        "task_id",
+        "claim_id",
+        "reason",
+        "src_chain_id",
+        "dest_chain_id",
+        "source_block_height",
+        "source_block_hash",
+        "source_tx_hash",
+        "evidence",
+    ] {
+        if let Some(value) = tx.get(key) {
+            let text = match value {
+                Json::Str(s) => s.clone(),
+                Json::Num(n) => n.to_string(),
+                other => other.to_string(),
+            };
+            print_kv(key, &text);
+        }
+    }
+    if let Some(params) = tx.get("params") {
+        print_kv("params", &params.to_string());
+    }
+    print_kv(
+        "nonce",
+        &tx.get("nonce")
+            .and_then(Json::as_u64)
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "?".to_string()),
+    );
+    if let Some(memo) = tx.get("memo").and_then(Json::as_str) {
+        if !memo.is_empty() {
+            print_kv("memo", memo);
+        }
+    }
+    if let Some(height) = tx.get("block_height").and_then(Json::as_u64) {
+        print_kv("block_height", &height.to_string());
+        print_kv(
+            "block_hash",
+            tx.get("block_hash").and_then(Json::as_str).unwrap_or("?"),
+        );
+        print_kv(
+            "tx_index",
+            &tx.get("tx_index")
+                .and_then(Json::as_u64)
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "?".to_string()),
+        );
+    }
+    Ok(())
+}
+
+/// `block`: a finalized block by height or header hash
+/// (ADR-120), plain text like `status`. The transaction
+/// hashes listed are each a `tx --hash` lookup away.
+fn cmd_block(args: &[String]) -> Result<(), CmdError> {
+    let flags = parse_flags(args, &["rpc", "rpc-socket", "height", "hash"])?;
+    let rpc = rpc_target(&flags)?;
+    let params = match (flag(&flags, "height"), flag(&flags, "hash")) {
+        (Some(height), None) => {
+            let height = height.parse::<u64>().map_err(|_| {
+                CmdError::Usage(format!("--height '{height}' is not a non-negative integer"))
+            })?;
+            Json::obj(vec![("height", Json::Num(height as i64))])
+        }
+        (None, Some(hash)) => {
+            let hash = Hash(parse_hex32(hash, "block hash")?);
+            Json::obj(vec![("hash", Json::Str(hash.to_hex()))])
+        }
+        _ => {
+            return Err(CmdError::Usage(
+                "block requires exactly one of --height <n> or --hash <hex>".to_string(),
+            ))
+        }
+    };
+    let block = rpc_call_target(&rpc, "get_block", params).map_err(CmdError::Failure)?;
+    print_kv(
+        "found",
+        &block
+            .get("found")
+            .and_then(Json::as_bool)
+            .map(|b| b.to_string())
+            .unwrap_or_else(|| "?".to_string()),
+    );
+    if block.get("found").and_then(Json::as_bool) != Some(true) {
+        return Ok(());
+    }
+    print_kv(
+        "height",
+        &block
+            .get("height")
+            .and_then(Json::as_u64)
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "?".to_string()),
+    );
+    for key in ["hash", "prev_hash", "state_root", "tx_root", "proposer"] {
+        print_kv(key, block.get(key).and_then(Json::as_str).unwrap_or("?"));
+    }
+    print_kv(
+        "timestamp",
+        &block
+            .get("timestamp")
+            .and_then(Json::as_u64)
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "?".to_string()),
+    );
+    print_kv(
+        "tx_count",
+        &block
+            .get("tx_count")
+            .and_then(Json::as_u64)
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "?".to_string()),
+    );
+    if let Some(hashes) = block.get("tx_hashes").and_then(Json::as_arr) {
+        for (index, hash) in hashes.iter().enumerate() {
+            println!("tx {index}: {}", hash.as_str().unwrap_or("?"));
+        }
+    }
     Ok(())
 }
 
