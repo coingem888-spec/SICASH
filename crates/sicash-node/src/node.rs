@@ -52,14 +52,17 @@ use sicash_core::{
     StateError,
 };
 use sicash_mempool::{Mempool, MAX_BLOCK_TXS};
-use sicash_networking::{Inbound, PeerAddress, PeerBook, PeerId, TcpNetwork, WireMessage};
+use sicash_networking::{
+    check_chain_id, check_protocol_version, verify_hello, Inbound, PeerAddress, PeerBook,
+    PeerId, TcpNetwork, WireMessage, MAX_MESSAGE_BYTES,
+};
 
 use crate::agent::{AgentConfig, AgentRuntime};
 use crate::config::Config;
 use crate::genesis::{GenesisError, GenesisParams, TestnetGenesis};
 use crate::gossip::{Gossip, GossipClass, PeerScores, MAX_STRIKES};
 use crate::rpc::{RpcContext, RpcInfo, SharedView};
-use crate::store::{ChainLog, StoreError};
+use crate::store::{load_last_vote, save_last_vote, ChainLog, DatadirLock, StoreError};
 use crate::tiebreak::{TieBreak, TieBreakEvent};
 
 /// Main-loop tick: how often the node checks for work.
@@ -157,6 +160,15 @@ fn fmt_polka(polka: Option<Option<Hash>>) -> String {
 pub const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(2);
 /// Maximum finalized blocks per sync response.
 pub const SYNC_LIMIT: u32 = 16;
+
+/// Maximum inbound messages handled per main-loop tick
+/// (audit N3). The loop used to drain the whole inbox
+/// before acting, so a flooding peer could starve
+/// `act()`/round timeouts/maintenance for as long as the
+/// flood lasted. The remainder stays queued for the next
+/// tick (100 ms later); honest traffic never approaches
+/// this many messages per tick.
+pub const MAX_INBOUND_BATCH: usize = 512;
 
 /// Minimum gap between rejection log lines from the same peer
 /// (Phase D, G2): a peer that keeps sending rejectable proposals
@@ -670,6 +682,24 @@ pub struct RealNode {
     last_finalized_at: Instant,
     last_maintenance: Instant,
     datadir: PathBuf,
+    /// Exclusive datadir lock (audit R1), held for the
+    /// node's whole lifetime: a second process on this
+    /// datadir fails fast at `open` instead of double-signing
+    /// with the same key. Never read after acquisition — the
+    /// held fd IS the lock.
+    _datadir_lock: DatadirLock,
+    /// The most recent vote this node signed (audit R1),
+    /// persisted to `last_vote.bin` before broadcast and
+    /// reloaded at startup. `emit_vote` refuses any new vote
+    /// that would conflict with it or fall behind it in
+    /// (height, round, step) order — the restart
+    /// double-sign guard.
+    last_signed_vote: Option<SignedVote>,
+    /// Last (height, round, type) a vote refusal was logged
+    /// for, so a persistent refusal (e.g. waiting out rounds
+    /// behind the persisted vote after a restart) logs once
+    /// per round instead of once per tick.
+    vote_refusal_logged: Option<(u64, u32, VoteType)>,
     log: ChainLog,
     dial_tx: Sender<PeerAddress>,
     dial_rx: Receiver<DialResult>,
@@ -809,9 +839,49 @@ impl RealNode {
         agent_enabled: bool,
         mining_enabled: bool,
     ) -> Result<Self, NodeError> {
+        // Audit R1: claim the datadir exclusively BEFORE any
+        // other startup side effect (binding ports, replaying
+        // the log). A second live process on this datadir
+        // fails fast here instead of signing votes with the
+        // same key concurrently.
+        let datadir_lock = DatadirLock::acquire(&datadir)?;
         let public_key = signing_key.verifying_key().to_bytes();
         let my_address = Address::from_pubkey(&public_key);
         let my_peer_id = PeerId::from_pubkey(&public_key);
+
+        // Audit R1: reload the last-signed vote. It is the
+        // node's memory of what it already signed before a
+        // crash/restart; `emit_vote` refuses conflicting or
+        // out-of-order votes against it. A vote by a
+        // DIFFERENT voter (the datadir's key was rotated)
+        // cannot double-sign against this key and is ignored
+        // with a warning; a vote that does not verify for
+        // this chain is corruption and fails startup.
+        let last_signed_vote = match load_last_vote(&datadir)? {
+            Some(signed) => {
+                if signed.vote.voter != my_address {
+                    eprintln!(
+                        "warning: ignoring persisted last-signed vote by {} (this node's address is {}); the datadir key appears to have been rotated",
+                        signed.vote.voter.to_hex(),
+                        my_address.to_hex()
+                    );
+                    None
+                } else if let Err(e) = signed.verify(cfg.chain_id) {
+                    return Err(NodeError::Config(format!(
+                        "persisted last-signed vote does not verify for chain {}: {e}; \
+                         refusing to start without trustworthy vote state (inspect last_vote.bin in the datadir)",
+                        cfg.chain_id
+                    )));
+                } else {
+                    println!(
+                        "loaded last-signed vote height={} round={} type={:?}; conflicting votes will be refused",
+                        signed.vote.height, signed.vote.round, signed.vote.vote_type
+                    );
+                    Some(signed)
+                }
+            }
+            None => None,
+        };
 
         // Genesis: the file the node was initialized with, if
         // any; otherwise the empty genesis (no validators — the
@@ -953,6 +1023,20 @@ impl RealNode {
             })?;
             let rt = AgentRuntime::open(&datadir, agent_cfg)
                 .map_err(|e| NodeError::Config(format!("agent runtime: {e}")))?;
+            // Audit fix R7: the agent key must never be the node
+            // key. One key doing both jobs collapses the identity
+            // separation the agent runtime relies on (the node
+            // signs consensus votes; the agent signs claims) and
+            // turns any agent-side key exposure into a validator
+            // compromise. Refuse to start the agent loop.
+            if rt.address() == my_address {
+                return Err(NodeError::Config(
+                    "agent key is the node key: the agent must use its own keypair \
+                     (agent_key), never the validator node_key — re-run \
+                     `sicash-node init` on a fresh datadir or replace agent_key"
+                        .to_string(),
+                ));
+            }
             println!(
                 "agent enabled: id={} address={} payout={}",
                 rt.id(),
@@ -1070,6 +1154,9 @@ impl RealNode {
             last_finalized_at: Instant::now(),
             last_maintenance: Instant::now() - MAINTENANCE_INTERVAL,
             datadir,
+            _datadir_lock: datadir_lock,
+            last_signed_vote,
+            vote_refusal_logged: None,
             log,
             dial_tx,
             dial_rx,
@@ -1419,9 +1506,15 @@ impl RealNode {
             // vote conflicting with another vote in the SAME
             // batch still reaches the engine right after it —
             // see the ADR for this limit).
+            // Bounded per tick (audit N3): a flooding peer
+            // must not starve act()/timeouts/maintenance —
+            // the rest of the queue is handled next tick.
             let mut batch = Vec::new();
-            while let Ok(inb) = self.inbox.try_recv() {
-                batch.push(inb);
+            while batch.len() < MAX_INBOUND_BATCH {
+                match self.inbox.try_recv() {
+                    Ok(inb) => batch.push(inb),
+                    Err(_) => break,
+                }
             }
             batch.sort_by_key(|inb| {
                 self.gossip.classify(&inb.msg) != GossipClass::Evidence
@@ -1802,13 +1895,41 @@ impl RealNode {
                 None => self.engine.clear_prevote_fallback(),
             }
         }
-        // Prevote.
-        if let Some(vote) = self.engine.take_prevote() {
-            out.push(self.emit_vote(vote));
+        // Prevote. The persisted-vote guard (audit R1) is
+        // checked before the engine casts, so a vote that
+        // would fall behind the last-signed vote never
+        // enters the tally as an unsigned placeholder.
+        if !self.vote_step_blocked(VoteType::Prevote) {
+            if let Some(vote) = self.engine.take_prevote() {
+                if let Some(msg) = self.emit_vote(vote) {
+                    out.push(msg);
+                }
+            }
         }
-        // Precommit.
-        if let Some(vote) = self.engine.take_precommit() {
-            out.push(self.emit_vote(vote));
+        // Precommit. Also skipped when the polka's choice
+        // conflicts with the persisted precommit at this
+        // (height, round): `take_precommit` can finalize
+        // locally on our own vote, and finalizing on a vote
+        // the guard would refuse to sign would diverge this
+        // node from the network.
+        if !self.vote_step_blocked(VoteType::Precommit) {
+            if self.precommit_would_conflict() {
+                let vote = Vote {
+                    voter: self.my_address,
+                    height: self.engine.height(),
+                    round: self.engine.round(),
+                    vote_type: VoteType::Precommit,
+                    block_hash: self.engine.prevote_polka(self.engine.round()).flatten(),
+                };
+                self.log_vote_refusal(
+                    &vote,
+                    "precommit choice conflicts with the persisted last-signed vote at this height/round",
+                );
+            } else if let Some(vote) = self.engine.take_precommit() {
+                if let Some(msg) = self.emit_vote(vote) {
+                    out.push(msg);
+                }
+            }
         }
         out
     }
@@ -1894,14 +2015,137 @@ impl RealNode {
         }
     }
 
-    /// Sign a vote, record the signed vote in the engine (so the
-    /// finality proof holds real signatures), and wrap it as an
-    /// outgoing message. Mirrors the sim's `emit_vote` (without
-    /// the Byzantine double-vote branch: this node is honest).
-    fn emit_vote(&mut self, vote: Vote) -> WireMessage {
-        let signed = SignedVote::sign(self.chain_id, vote, &self.signing_key);
+    /// The step order of a vote type within one round:
+    /// prevote before precommit. The persisted-vote guard
+    /// compares (height, round, step) lexicographically.
+    fn vote_step(vote_type: VoteType) -> u8 {
+        match vote_type {
+            VoteType::Prevote => 0,
+            VoteType::Precommit => 1,
+        }
+    }
+
+    /// True when signing ANY vote of `vote_type` at the
+    /// engine's current (height, round) would fall behind
+    /// the persisted last-signed vote in (height, round,
+    /// step) order (audit R1). After a restart the engine
+    /// resumes at round 0, but the pre-crash process may
+    /// already have signed votes at higher rounds of this
+    /// height — forgotten except for the last one. Signing
+    /// behind that point risks conflicting with a forgotten
+    /// vote, so the node waits (rounds climb again via
+    /// proposals) instead of voting. Checked BEFORE the
+    /// engine casts, so no unsigned placeholder enters the
+    /// tally for a vote that will never be signed.
+    fn vote_step_blocked(&self, vote_type: VoteType) -> bool {
+        let Some(prev) = &self.last_signed_vote else {
+            return false;
+        };
+        let p = &prev.vote;
+        let height = self.engine.height();
+        let round = self.engine.round();
+        height < p.height
+            || (height == p.height
+                && (round < p.round
+                    || (round == p.round
+                        && Self::vote_step(vote_type) < Self::vote_step(p.vote_type))))
+    }
+
+    /// True when the precommit the engine would cast now
+    /// (the prevote polka's choice) conflicts with the
+    /// persisted precommit at this (height, round) (audit
+    /// R1). Checked before `take_precommit`, because that
+    /// call can finalize locally on the node's own vote —
+    /// finalizing on a vote the guard would then refuse to
+    /// sign would diverge this node from the network.
+    fn precommit_would_conflict(&self) -> bool {
+        let Some(prev) = &self.last_signed_vote else {
+            return false;
+        };
+        let p = &prev.vote;
+        if p.height != self.engine.height()
+            || p.round != self.engine.round()
+            || p.vote_type != VoteType::Precommit
+        {
+            return false;
+        }
+        match self.engine.prevote_polka(self.engine.round()) {
+            Some(choice) => choice != p.block_hash,
+            None => false, // No polka: take_precommit casts nothing.
+        }
+    }
+
+    /// Log a vote refusal once per (height, round, type).
+    fn log_vote_refusal(&mut self, vote: &Vote, reason: &str) {
+        let key = (vote.height, vote.round, vote.vote_type);
+        if self.vote_refusal_logged != Some(key) {
+            self.vote_refusal_logged = Some(key);
+            eprintln!(
+                "refusing to sign vote height={} round={} type={:?}: {reason}",
+                vote.height, vote.round, vote.vote_type
+            );
+        }
+    }
+
+    /// Sign a vote, persist it as the last-signed vote, record
+    /// the signed vote in the engine (so the finality proof
+    /// holds real signatures), and wrap it as an outgoing
+    /// message. Mirrors the sim's `emit_vote` (without the
+    /// Byzantine double-vote branch: this node is honest).
+    ///
+    /// Audit R1 guard: a vote that conflicts with the
+    /// persisted last-signed vote (same height/round/type,
+    /// different block hash) is never signed — signing it
+    /// would be slashable double-sign evidence against this
+    /// validator. Instead the ORIGINAL signed vote is
+    /// re-recorded in the engine (repairing the tally
+    /// placeholder the cast just made) and re-broadcast, so
+    /// peers that missed it before a crash still see it. A
+    /// vote behind the persisted (height, round, step)
+    /// order is refused outright. The signed vote is
+    /// persisted (atomic + synced) BEFORE it is returned
+    /// for broadcast; if persistence fails, the vote is not
+    /// broadcast at all.
+    fn emit_vote(&mut self, vote: Vote) -> Option<WireMessage> {
+        if let Some(prev) = self.last_signed_vote.clone() {
+            let p = &prev.vote;
+            let behind = vote.height < p.height
+                || (vote.height == p.height
+                    && (vote.round < p.round
+                        || (vote.round == p.round
+                            && Self::vote_step(vote.vote_type)
+                                < Self::vote_step(p.vote_type))));
+            if behind {
+                self.log_vote_refusal(
+                    &vote,
+                    "behind the persisted last-signed vote (restart guard)",
+                );
+                return None;
+            }
+            if vote.height == p.height
+                && vote.round == p.round
+                && vote.vote_type == p.vote_type
+                && vote.block_hash != p.block_hash
+            {
+                self.log_vote_refusal(
+                    &vote,
+                    "conflicts with the persisted last-signed vote at this height/round; re-broadcasting the original vote instead",
+                );
+                self.engine.record_own_signed_vote(prev.clone());
+                return Some(WireMessage::Vote(prev));
+            }
+        }
+        let signed = SignedVote::sign(self.chain_id, vote.clone(), &self.signing_key);
+        if let Err(e) = save_last_vote(&self.datadir, &signed) {
+            eprintln!(
+                "refusing to broadcast vote height={} round={} type={:?}: could not persist last-signed vote: {e}",
+                vote.height, vote.round, vote.vote_type
+            );
+            return None;
+        }
+        self.last_signed_vote = Some(signed.clone());
         self.engine.record_own_signed_vote(signed.clone());
-        WireMessage::Vote(signed)
+        Some(WireMessage::Vote(signed))
     }
 
     /// Retain the frozen tie-break winner's block for
@@ -1932,11 +2176,27 @@ impl RealNode {
     /// round. Returns messages to broadcast.
     fn force_round_end(&mut self) -> Vec<WireMessage> {
         let mut out = Vec::new();
-        if let Some(vote) = self.engine.prevote_timeout() {
-            out.push(self.emit_vote(vote));
+        // Timeout votes go through the same persisted-vote
+        // guard as ordinary votes (audit R1): a nil timeout
+        // vote at a (height, round, type) already signed
+        // before a restart would be a double-sign. The
+        // step-blocked pre-check keeps the engine from
+        // casting a placeholder for a vote that cannot be
+        // signed; exact conflicts are handled in
+        // `emit_vote` (the original vote is re-broadcast).
+        if !self.vote_step_blocked(VoteType::Prevote) {
+            if let Some(vote) = self.engine.prevote_timeout() {
+                if let Some(msg) = self.emit_vote(vote) {
+                    out.push(msg);
+                }
+            }
         }
-        if let Some(vote) = self.engine.precommit_timeout() {
-            out.push(self.emit_vote(vote));
+        if !self.vote_step_blocked(VoteType::Precommit) {
+            if let Some(vote) = self.engine.precommit_timeout() {
+                if let Some(msg) = self.emit_vote(vote) {
+                    out.push(msg);
+                }
+            }
         }
         // §4 L7: snapshot the round just ended BEFORE
         // `advance_round` clears the proposal and vote flags.
@@ -2320,8 +2580,46 @@ impl RealNode {
             WireMessage::Hello {
                 peer_id,
                 listen_addr,
-                ..
+                public_key,
+                signature,
+                protocol_version,
+                chain_id,
             } => {
+                // Audit N2: the networking layer verifies the
+                // first Hello against the TLS certificate and
+                // drops any second Hello mid-connection, so a
+                // Hello reaching this arm should already be
+                // the verified handshake Hello. Verify again
+                // here (defense in depth) and bind it to the
+                // connection it arrived on: the claimed
+                // `peer_id` must be the connection's peer
+                // (`from`), the signature must verify, and
+                // the version/chain must be ours. A Hello
+                // must never write another peer's peerbook
+                // entry — `note_peer` below only ever records
+                // the sender's own verified address.
+                let verified = peer_id == from
+                    && check_protocol_version(protocol_version).is_ok()
+                    && check_chain_id(chain_id, self.chain_id).is_ok()
+                    && verify_hello(
+                        &peer_id,
+                        &listen_addr,
+                        &public_key,
+                        &signature,
+                        protocol_version,
+                        chain_id,
+                    )
+                    .is_ok();
+                if !verified {
+                    eprintln!(
+                        "dropping unverified Hello from peer={} claiming peer_id={}; disconnecting",
+                        from.to_hex(),
+                        peer_id.to_hex()
+                    );
+                    self.net.disconnect(&from);
+                    self.strike(from);
+                    return Ok(());
+                }
                 // Learn the peer's listen address and share ours.
                 self.book.note_peer(peer_id, listen_addr);
                 self.save_peers();
@@ -2570,10 +2868,31 @@ impl RealNode {
                 }
             }
             WireMessage::SyncRequest { from_height, limit } => {
+                // Audit N1: cap the responder side too.
+                // `SYNC_LIMIT` was only requester politeness;
+                // a peer asking for `u32::MAX` blocks made
+                // this loop clone (and the send path encode)
+                // the whole chain on the main loop. The
+                // response is also size-capped incrementally
+                // so the encoded frame stays within
+                // `MAX_MESSAGE_BYTES` instead of being built
+                // in full and then rejected (or disconnecting
+                // an honest syncing peer whose 16 blocks
+                // happen to be large).
+                let limit = limit.min(SYNC_LIMIT);
                 let mut blocks = Vec::new();
+                let mut encoded_bytes = 5usize; // tag + block count
                 let mut h = from_height;
                 while (blocks.len() as u32) < limit && (h as usize) < self.finalized.len() {
-                    blocks.push(self.finalized[h as usize].clone());
+                    let fin = &self.finalized[h as usize];
+                    let block_bytes = fin.encode().len() + 4; // length prefix
+                    if !blocks.is_empty()
+                        && encoded_bytes + block_bytes > MAX_MESSAGE_BYTES
+                    {
+                        break;
+                    }
+                    encoded_bytes += block_bytes;
+                    blocks.push(fin.clone());
                     h += 1;
                 }
                 let _ = self.net.send(&from, &WireMessage::SyncResponse { blocks });
@@ -3188,6 +3507,107 @@ mod tests {
             nodes.push(node);
         }
         (dirs, nodes, keys)
+    }
+
+    #[test]
+    fn emit_vote_refuses_conflicts_with_persisted_last_vote() {
+        // Audit R1: the persisted last-signed vote is the
+        // node's memory across restarts. A conflicting vote
+        // at the same (height, round, type) is never signed
+        // (the original is re-broadcast instead), a vote
+        // behind the persisted (height, round, step) order
+        // is refused, and an in-order vote signs, persists,
+        // and becomes the new last-signed vote.
+        let (dirs, mut nodes, keys) = three_test_nodes("r1guard");
+        let node = &mut nodes[0];
+        let me = node.my_address;
+        let height = node.engine.height();
+        let sign = |round: u32, vote_type: VoteType, hash: Option<Hash>| {
+            SignedVote::sign(
+                node.chain_id,
+                Vote {
+                    voter: me,
+                    height,
+                    round,
+                    vote_type,
+                    block_hash: hash,
+                },
+                &keys[0],
+            )
+        };
+        // Pretend a pre-crash process signed prevote round 5
+        // for hash A at this height.
+        let original = sign(5, VoteType::Prevote, Some(Hash([0xAA; 32])));
+        crate::store::save_last_vote(&node.datadir, &original).unwrap();
+        node.last_signed_vote = Some(original.clone());
+
+        // Behind: round 0 is behind the persisted round 5.
+        assert!(node.vote_step_blocked(VoteType::Prevote));
+        let behind = Vote {
+            voter: me,
+            height,
+            round: 0,
+            vote_type: VoteType::Prevote,
+            block_hash: Some(Hash([0xBB; 32])),
+        };
+        assert!(
+            node.emit_vote(behind).is_none(),
+            "a vote behind the persisted order must be refused"
+        );
+        // Conflict: same (height, round, type), different
+        // hash — never signed; the original comes back.
+        let conflicting = Vote {
+            voter: me,
+            height,
+            round: 5,
+            vote_type: VoteType::Prevote,
+            block_hash: Some(Hash([0xBB; 32])),
+        };
+        match node.emit_vote(conflicting) {
+            Some(WireMessage::Vote(sv)) => {
+                assert_eq!(sv, original, "conflict must re-broadcast the original vote");
+            }
+            other => panic!("expected re-broadcast of original vote, got {other:?}"),
+        }
+        assert_eq!(node.last_signed_vote, Some(original.clone()));
+        // Identical re-sign is fine (deterministic signature:
+        // the same bytes, not a double-sign).
+        let identical = Vote {
+            voter: me,
+            height,
+            round: 5,
+            vote_type: VoteType::Prevote,
+            block_hash: Some(Hash([0xAA; 32])),
+        };
+        match node.emit_vote(identical) {
+            Some(WireMessage::Vote(sv)) => assert_eq!(sv, original),
+            other => panic!("expected identical vote, got {other:?}"),
+        }
+        // In order: round 6 signs, persists, and advances
+        // the last-signed vote.
+        let next = Vote {
+            voter: me,
+            height,
+            round: 6,
+            vote_type: VoteType::Prevote,
+            block_hash: Some(Hash([0xBB; 32])),
+        };
+        let signed_next = match node.emit_vote(next) {
+            Some(WireMessage::Vote(sv)) => sv,
+            other => panic!("expected signed vote, got {other:?}"),
+        };
+        assert_eq!(node.last_signed_vote, Some(signed_next.clone()));
+        assert_eq!(
+            crate::store::load_last_vote(&node.datadir).unwrap(),
+            Some(signed_next),
+            "the signed vote must be persisted before broadcast"
+        );
+        // Precommit at round 5 is now behind (round 6
+        // prevote persisted): step order refuses it.
+        assert!(node.vote_step_blocked(VoteType::Precommit));
+        for d in &dirs {
+            let _ = std::fs::remove_dir_all(d);
+        }
     }
 
     /// One pump tick over `nodes`: run every node's act(),

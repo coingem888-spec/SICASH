@@ -225,7 +225,7 @@ pub fn validator_set_for_height(state: &sicash_core::State, height: u64) -> Vali
         .map_or(false, |t| height >= t);
     if transitioned || state.transition_fires_at(height) {
         let records: Vec<ValidatorRecord> = state.validators.values().cloned().collect();
-        initial_validator_set(&records)
+        initial_validator_set(&records, state.current_epoch)
     } else {
         ValidatorSet::from_state(state)
     }
@@ -285,12 +285,20 @@ pub fn select_initial_validators(records: &[ValidatorRecord]) -> Vec<Validator> 
 /// Build the capped initial PoS validator set at the transition
 /// height: the top [`INITIAL_VALIDATOR_CAP`] bonded validators
 /// (see [`select_initial_validators`]), as a canonical
-/// `ValidatorSet` in address order with epoch 0 (callers that
-/// need a real epoch should rebuild via
-/// `ValidatorSet::from_records_at` on the selected records).
-/// At or under the cap this is identical to
-/// `ValidatorSet::from_records`.
-pub fn initial_validator_set(records: &[ValidatorRecord]) -> ValidatorSet {
+/// `ValidatorSet` in address order at `epoch` (the state's real
+/// current epoch — the ADR-027 evidence window is computed from
+/// it, so it must never be hard-coded).
+///
+/// The cap limits VOTING membership only (C5): the set carries
+/// the evidence bookkeeping for every record, selected or not —
+/// `unbonding` holds every record with locked unbonding stake
+/// (a fully-unbonding validator never enters the selection, but
+/// its evidence window must survive the transition), and
+/// `bonded_locked` holds every bonded address (a cap-evicted
+/// validator's bonded stake is still slashable). At or under
+/// the cap this is identical to
+/// `ValidatorSet::from_records_at(records, epoch)`.
+pub fn initial_validator_set(records: &[ValidatorRecord], epoch: u64) -> ValidatorSet {
     let mut selected: Vec<ValidatorRecord> = records
         .iter()
         .filter(|r| r.status() == ValidatorStatus::Bonded)
@@ -303,7 +311,16 @@ pub fn initial_validator_set(records: &[ValidatorRecord]) -> ValidatorSet {
             .then_with(|| a.address.0.cmp(&b.address.0))
     });
     selected.truncate(INITIAL_VALIDATOR_CAP);
-    ValidatorSet::from_records(&selected)
+    // Start from the uncapped construction over ALL records so
+    // the unbonding map, the locked-bonded set, and the epoch
+    // are complete, then cap the voting membership to the
+    // selection (address order, as `ValidatorSet` requires).
+    let mut set = ValidatorSet::from_records_at(records, epoch);
+    let selected_addresses: std::collections::BTreeSet<_> =
+        selected.iter().map(|r| r.address).collect();
+    set.validators
+        .retain(|v| selected_addresses.contains(&v.address));
+    set
 }
 
 #[cfg(test)]
@@ -481,7 +498,7 @@ mod tests {
             assert!(!stakes.contains(&s), "stake {s} must be cut by the cap");
         }
         // The canonical set built from the same records agrees.
-        let set = initial_validator_set(&records);
+        let set = initial_validator_set(&records, 0);
         assert_eq!(set.validators.len(), 100);
         assert_eq!(set.total_power(), (51..=150u128).sum());
         // Address-ordered, as ValidatorSet requires.
@@ -530,8 +547,8 @@ mod tests {
         assert_eq!(forward, backward);
         // The canonical set agrees too.
         assert_eq!(
-            initial_validator_set(&records),
-            initial_validator_set(&reversed)
+            initial_validator_set(&records, 0),
+            initial_validator_set(&reversed, 0)
         );
     }
 
@@ -576,7 +593,7 @@ mod tests {
         let selected = select_initial_validators(&records);
         assert_eq!(selected.len(), 3);
         assert_eq!(selected[0].bonded_stake, Amount(30));
-        assert_eq!(initial_validator_set(&records).validators.len(), 3);
+        assert_eq!(initial_validator_set(&records, 0).validators.len(), 3);
     }
 
     #[test]

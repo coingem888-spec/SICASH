@@ -213,13 +213,75 @@ pub fn is_loopback_addr(addr: &str) -> bool {
     host == "127.0.0.1" || host == "::1"
 }
 
+/// Whether an HTTP `Host` header value names a loopback
+/// host (audit R3): `127.0.0.1`, `::1`, or `localhost`,
+/// each with an optional `:port` (IPv6 bracketed). Unlike
+/// `is_loopback_addr` (which validates a *bind* address and
+/// refuses the ambiguous `localhost` name), this validates
+/// what a client *claims* to be talking to: a rebinding
+/// site's hostname is rejected, while this node's own
+/// clients (`127.0.0.1:<port>` over TCP, `localhost` over
+/// the Unix socket) pass.
+fn host_header_is_loopback(host: &str) -> bool {
+    let host = host.trim();
+    // Bracketed IPv6: [::1] or [::1]:9443.
+    if let Some(rest) = host.strip_prefix('[') {
+        return match rest.split_once(']') {
+            Some((inside, tail)) => {
+                inside == "::1"
+                    && (tail.is_empty()
+                        || tail
+                            .strip_prefix(':')
+                            .map(|p| p.parse::<u16>().is_ok())
+                            .unwrap_or(false))
+            }
+            None => false,
+        };
+    }
+    let name = match host.rsplit_once(':') {
+        Some((name, port)) => {
+            if port.parse::<u16>().is_err() {
+                return false;
+            }
+            name
+        }
+        None => host,
+    };
+    name == "127.0.0.1" || name == "::1" || name.eq_ignore_ascii_case("localhost")
+}
+
+/// Whether a `Content-Type` header value is
+/// `application/json` (parameters such as `; charset=utf-8`
+/// allowed). See the R3 note in `handle_stream`: requiring
+/// the JSON media type forces a CORS preflight on browser
+/// fetches, which this server never approves.
+fn is_json_content_type(content_type: &str) -> bool {
+    let media = content_type.split(';').next().unwrap_or("").trim();
+    media.eq_ignore_ascii_case("application/json")
+}
+
+/// Whether an `Origin` header value is a loopback origin
+/// (`http://127.0.0.1:8080`, `https://[::1]`, ...). A
+/// malformed or non-loopback origin is rejected.
+fn origin_is_loopback(origin: &str) -> bool {
+    let rest = match origin.trim().split_once("://") {
+        Some((_, rest)) => rest,
+        None => return false,
+    };
+    // Authority ends at the first path separator; userinfo
+    // (`user@host`) is not expected but stripped if present.
+    let authority = rest.split('/').next().unwrap_or("");
+    let authority = authority.rsplit('@').next().unwrap_or("");
+    host_header_is_loopback(authority)
+}
+
 /// Serve RPC requests on `listener` forever (one thread per
 /// connection). This function never returns under normal
 /// operation; the node process exiting ends it.
 pub fn serve(listener: TcpListener, ctx: RpcContext) {
     for conn in listener.incoming() {
         match conn {
-            Ok(mut stream) => {
+            Ok(stream) => {
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
                 let ctx = ctx.clone();
                 std::thread::Builder::new()
@@ -244,7 +306,7 @@ pub fn serve(listener: TcpListener, ctx: RpcContext) {
 pub fn serve_unix(listener: UnixListener, ctx: RpcContext) {
     for conn in listener.incoming() {
         match conn {
-            Ok(mut stream) => {
+            Ok(stream) => {
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
                 let ctx = ctx.clone();
                 std::thread::Builder::new()
@@ -340,23 +402,82 @@ fn handle_stream<S: Read + Write>(mut stream: S, ctx: &RpcContext) -> Result<(),
         return write_response(&mut stream, 405, &err_json("only POST is supported"));
     }
     let mut content_length: usize = 0;
+    let mut host: Option<String> = None;
+    let mut content_type: Option<String> = None;
+    let mut origin: Option<String> = None;
     for line in lines {
         if let Some((name, value)) = line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("content-length") {
+            let name = name.trim();
+            let value = value.trim();
+            if name.eq_ignore_ascii_case("content-length") {
                 content_length = value
-                    .trim()
                     .parse::<usize>()
                     .map_err(|_| "rpc: bad Content-Length".to_string())?;
+            } else if name.eq_ignore_ascii_case("host") {
+                host = Some(value.to_string());
+            } else if name.eq_ignore_ascii_case("content-type") {
+                content_type = Some(value.to_string());
+            } else if name.eq_ignore_ascii_case("origin") {
+                origin = Some(value.to_string());
             }
         }
     }
     if content_length > MAX_RPC_BODY_BYTES {
         return write_response(&mut stream, 413, &err_json("request body too large"));
     }
+    // Read (and thereby consume) the body BEFORE the R3
+    // rejections below: closing a socket with unread received
+    // data makes the kernel send RST, which can discard the
+    // rejection response before the client reads it.
     let mut body = vec![0u8; content_length];
     stream
         .read_exact(&mut body)
         .map_err(|e| format!("rpc read body: {e}"))?;
+    // Audit R3: the RPC binds loopback with no
+    // authentication, so a browser must not be able to drive
+    // it. Three checks, cheapest first:
+    // - `Host` must name a loopback host. A DNS-rebinding
+    //   site arrives with its own hostname in `Host` even
+    //   though the socket landed on 127.0.0.1.
+    // - `Content-Type` must be `application/json`. A
+    //   cross-origin browser fetch with a JSON content type
+    //   is not a "simple request": the browser sends a CORS
+    //   preflight first, which this server never approves,
+    //   so the real request is never sent. (A `text/plain`
+    //   simple request would skip the preflight — that was
+    //   the CSRF vector.)
+    // - An `Origin` header, when present, must be loopback:
+    //   browsers always send it on POST fetches, and this
+    //   node's own clients never do.
+    match &host {
+        Some(h) if host_header_is_loopback(h) => {}
+        _ => {
+            return write_response(
+                &mut stream,
+                403,
+                &err_json("rpc: Host header must be a loopback host"),
+            );
+        }
+    }
+    match &content_type {
+        Some(ct) if is_json_content_type(ct) => {}
+        _ => {
+            return write_response(
+                &mut stream,
+                415,
+                &err_json("rpc: Content-Type must be application/json"),
+            );
+        }
+    }
+    if let Some(o) = &origin {
+        if !origin_is_loopback(o) {
+            return write_response(
+                &mut stream,
+                403,
+                &err_json("rpc: cross-origin requests are not accepted"),
+            );
+        }
+    }
     let text = String::from_utf8(body).map_err(|_| "rpc: request body is not UTF-8".to_string())?;
     let req = match Json::parse(&text) {
         Ok(v) => v,
@@ -373,8 +494,10 @@ fn write_response<W: Write>(stream: &mut W, status: u16, body: &Json) -> Result<
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
+        403 => "Forbidden",
         405 => "Method Not Allowed",
         413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
         _ => "OK",
     };
     let head = format!(
@@ -1093,6 +1216,13 @@ fn tx_json(
             fields.push(("pubkey", Json::Str(to_hex(pubkey))));
             fields.push(("amount", Json::Str(amount.0.to_string())));
         }
+        TxBody::Unbond { amount } => {
+            fields.push(("kind", Json::Str("unbond".to_string())));
+            fields.push(("amount", Json::Str(amount.0.to_string())));
+        }
+        TxBody::CompleteUnbond => {
+            fields.push(("kind", Json::Str("complete-unbond".to_string())));
+        }
         TxBody::Vcr(VcrOp::TaskCreate { spec }) => {
             fields.push(("kind", Json::Str("task-create".to_string())));
             fields.push(("task_kind", Json::Str(spec.kind().name().to_string())));
@@ -1587,6 +1717,78 @@ mod tests {
         );
         let e = rpc_call(&addr, "nope", Json::Obj(vec![])).unwrap_err();
         assert!(e.contains("unknown method"));
+    }
+
+    #[test]
+    fn rpc_rejects_non_loopback_host_and_browser_csrf_shapes() {
+        // Audit R3: the loopback RPC must not be drivable by
+        // a browser. A DNS-rebinding Host, a `text/plain`
+        // simple-request Content-Type (the CSRF shape that
+        // skips CORS preflight), and a non-loopback Origin
+        // are all refused before dispatch; the node's own
+        // client shape still works.
+        assert!(host_header_is_loopback("127.0.0.1:9443"));
+        assert!(host_header_is_loopback("127.0.0.1"));
+        assert!(host_header_is_loopback("[::1]:9443"));
+        assert!(host_header_is_loopback("localhost"));
+        assert!(!host_header_is_loopback("evil.example:9443"));
+        assert!(!host_header_is_loopback("127.0.0.1.evil.example"));
+        assert!(!host_header_is_loopback("0.0.0.0:9443"));
+        assert!(is_json_content_type("application/json"));
+        assert!(is_json_content_type("application/json; charset=utf-8"));
+        assert!(!is_json_content_type("text/plain"));
+        assert!(origin_is_loopback("http://127.0.0.1:8080"));
+        assert!(!origin_is_loopback("https://evil.example"));
+        assert!(!origin_is_loopback("null"));
+
+        let ctx = test_ctx();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        std::thread::Builder::new()
+            .name("sicash-test-rpc-r3".to_string())
+            .spawn(move || serve(listener, ctx))
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let body = "{\"method\":\"node_status\",\"params\":{}}";
+        let raw = |request: String| -> String {
+            let mut s = TcpStream::connect(&addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            s.write_all(request.as_bytes()).unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).unwrap();
+            out
+        };
+        let mk = |host: &str, ctype: &str, origin: Option<&str>| -> String {
+            let origin_line = origin
+                .map(|o| format!("Origin: {o}\r\n"))
+                .unwrap_or_default();
+            format!(
+                "POST / HTTP/1.1\r\nHost: {host}\r\nContent-Type: {ctype}\r\n{origin_line}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        // Rebinding Host: refused, method never dispatched.
+        let r = raw(mk("evil.example", "application/json", None));
+        assert!(r.contains("403"), "{r}");
+        assert!(!r.contains("chain_id"), "{r}");
+        // CSRF simple-request shape: refused.
+        let r = raw(mk(&addr, "text/plain", None));
+        assert!(r.contains("415"), "{r}");
+        // Browser fetch from a web origin: refused.
+        let r = raw(mk(&addr, "application/json", Some("https://evil.example")));
+        assert!(r.contains("403"), "{r}");
+        // Missing Host: refused.
+        let r = raw(format!(
+            "POST / HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ));
+        assert!(r.contains("403"), "{r}");
+        // The node's own client shape still works.
+        let status = rpc_call(&addr, "node_status", Json::Obj(vec![])).unwrap();
+        assert_eq!(
+            status.get("chain_id").and_then(Json::as_u64),
+            Some(DEV_CHAIN_ID)
+        );
     }
 
     fn test_sock_dir(name: &str) -> PathBuf {

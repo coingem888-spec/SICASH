@@ -63,7 +63,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ed25519_dalek::Verifier;
+use ed25519_dalek::{Signer, SigningKey, Verifier};
 
 use crate::encoding::{put_fixed, put_u128, put_u32, put_u64, put_u8, DecodeError, Reader};
 use crate::hash::{sha256_multi, to_hex};
@@ -95,6 +95,24 @@ pub const BRIDGE_SET_MAX_AGE_HEIGHTS: u64 = 100;
 /// Domain separator for the set-update record hash (the receipt
 /// hash of a `SetUpdate` transaction).
 pub const BRIDGE_SET_UPDATE_DOMAIN: &[u8] = b"sicash-bridge-set-update-v1";
+
+/// Domain separator for set-update attestation signatures
+/// (audit fix E-09): the bytes a currently tracked validator
+/// signs to attest that `new_set` is the source chain's
+/// validator set as of the attesting header.
+pub const SET_UPDATE_ATTESTATION_DOMAIN: &[u8] = b"sicash-set-update-v1";
+
+/// Encoded size of one [`TrackedValidator`]:
+/// `address(32) || public_key(32) || power(16)`. Decode uses it
+/// to bound a declared validator count by the remaining input
+/// before allocating (audit fix E-02).
+pub const TRACKED_VALIDATOR_LEN: usize = 32 + 32 + 16;
+
+/// Encoded size of one [`LightPrecommit`]:
+/// `voter(32) || public_key(32) || signature(64)`. Decode uses
+/// it to bound a declared precommit count by the remaining
+/// input before allocating (audit fix E-02).
+pub const LIGHT_PRECOMMIT_LEN: usize = 32 + 32 + 64;
 
 /// What a bridge message carries: a lock of native on the source
 /// chain, or a burn of wrapped on the source chain (of the burn).
@@ -564,14 +582,17 @@ impl BridgeLedger {
 /// What the light client does NOT do: it cannot check that the
 /// claimed validator set is the set the source block's state
 /// root commits — the destination holds no source state. A set
-/// update is attested by a precommit quorum of the previously
-/// tracked set over a header whose state root commits the new
-/// set; the trust is in that quorum, the same trust a
-/// Tendermint light client places in the set it already trusts
-/// to attest the next set. A `next_validators_hash` header
-/// field would close the gap; it is recorded as follow-up work
-/// in ADR-055, not built here (it needs a header-format change
-/// outside this task's scope).
+/// update therefore carries TWO proofs by the previously
+/// tracked set (audit fix E-09): the finality proof of the
+/// attesting header, and a set-update attestation — quorum
+/// signatures over a payload binding the new set's hash to
+/// that header's hash. The trust is in that quorum, the same
+/// trust a Tendermint light client places in the set it
+/// already trusts to attest the next set. A
+/// `next_validators_hash` header field (ADR-104) would let the
+/// header hash itself commit to the set and retire the
+/// separate attestation; it needs a header-format change and
+/// remains follow-up work.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrackedValidator {
     /// Validator address (derived from `public_key`).
@@ -743,11 +764,19 @@ impl TrackedValidatorSet {
         out
     }
 
-    /// Decode one set from the reader's current position.
+    /// Decode one set from the reader's current position. The
+    /// declared validator count is bounded by the remaining
+    /// input before any allocation (audit fix E-02).
     pub fn decode_from(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
         let chain_id = r.u64()?;
         let as_of_height = r.u64()?;
         let count = r.u32()? as usize;
+        if count > r.remaining() / TRACKED_VALIDATOR_LEN {
+            return Err(DecodeError::LengthTooLarge {
+                declared: count,
+                remaining: r.remaining(),
+            });
+        }
         let mut validators = Vec::with_capacity(count);
         for _ in 0..count {
             validators.push(TrackedValidator::decode_from(r)?);
@@ -823,10 +852,18 @@ impl FinalityProof {
         out
     }
 
-    /// Decode one proof from the reader's current position.
+    /// Decode one proof from the reader's current position. The
+    /// declared precommit count is bounded by the remaining
+    /// input before any allocation (audit fix E-02).
     pub fn decode_from(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
         let round = r.u32()?;
         let count = r.u32()? as usize;
+        if count > r.remaining() / LIGHT_PRECOMMIT_LEN {
+            return Err(DecodeError::LengthTooLarge {
+                declared: count,
+                remaining: r.remaining(),
+            });
+        }
         let mut precommits = Vec::with_capacity(count);
         for _ in 0..count {
             precommits.push(LightPrecommit::decode_from(r)?);
@@ -841,6 +878,125 @@ impl FinalityProof {
         r.finish()?;
         Ok(proof)
     }
+}
+
+/// A set-update attestation (audit fix E-09): precommit-shaped
+/// signatures by the CURRENTLY tracked validator set over a
+/// payload that binds the claimed new set to the attesting
+/// header — `domain || chain_id || voter || header_hash ||
+/// new_set_hash` (see [`set_update_attestation_payload`]).
+///
+/// This is what a `SetUpdate` was missing: the header's
+/// finality proof attests the HEADER, but nothing attested
+/// that the claimed `new_set` is the set that header's state
+/// root commits, so anyone holding one public finalized header
+/// could install a validator set of their own choosing. The
+/// attestation closes that gap with the types that exist: a
+/// quorum of the tracked set must have signed THIS new set's
+/// hash for THIS header. (The long-term Tendermint form is a
+/// `next_validators_hash` header field — ADR-104 — which needs
+/// a header-format change; the attestation is the strongest
+/// binding the current header supports, and the two compose:
+/// when the header field lands, the attestation payload can
+/// drop the explicit set hash because the header hash will
+/// commit to it.)
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SetUpdateAttestation {
+    /// One signature per attesting validator of the tracked set.
+    pub precommits: Vec<LightPrecommit>,
+}
+
+impl SetUpdateAttestation {
+    /// Canonical encoding: `count(u32 BE) || per-precommit
+    /// encoding`.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        put_u32(&mut out, self.precommits.len() as u32);
+        for p in &self.precommits {
+            out.extend_from_slice(&p.encode());
+        }
+        out
+    }
+
+    /// Decode one attestation from the reader's current
+    /// position. The declared precommit count is bounded by
+    /// the remaining input before any allocation (audit fix
+    /// E-02).
+    pub fn decode_from(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        let count = r.u32()? as usize;
+        if count > r.remaining() / LIGHT_PRECOMMIT_LEN {
+            return Err(DecodeError::LengthTooLarge {
+                declared: count,
+                remaining: r.remaining(),
+            });
+        }
+        let mut precommits = Vec::with_capacity(count);
+        for _ in 0..count {
+            precommits.push(LightPrecommit::decode_from(r)?);
+        }
+        Ok(Self { precommits })
+    }
+
+    /// Decode a canonical encoding. Rejects trailing bytes.
+    pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
+        let mut r = Reader::new(bytes);
+        let attestation = Self::decode_from(&mut r)?;
+        r.finish()?;
+        Ok(attestation)
+    }
+
+    /// Build an attestation: every key in `keys` signs the
+    /// attestation payload for (`header`, `new_set`) on
+    /// `chain_id`. The caller (a source-chain validator set
+    /// rotating, or the bridge simulation) supplies the CURRENT
+    /// set's keys; verification decides whether they reach
+    /// quorum against the tracked set.
+    pub fn sign(
+        chain_id: u64,
+        header: &BlockHeader,
+        new_set: &TrackedValidatorSet,
+        keys: &[SigningKey],
+    ) -> Self {
+        let header_hash = header.hash();
+        let new_set_hash = new_set.hash();
+        let precommits = keys
+            .iter()
+            .map(|k| {
+                let public_key = k.verifying_key().to_bytes();
+                let voter = Address::from_pubkey(&public_key);
+                let payload =
+                    set_update_attestation_payload(chain_id, &voter, &header_hash, &new_set_hash);
+                LightPrecommit {
+                    voter,
+                    public_key,
+                    signature: k.sign(&payload).to_bytes(),
+                }
+            })
+            .collect();
+        Self { precommits }
+    }
+}
+
+/// The bytes a set-update attestation signature signs (audit
+/// fix E-09): `b"sicash-set-update-v1" || chain_id(u64 BE) ||
+/// voter(32) || header_hash(32) || new_set_hash(32)`. The
+/// header hash commits to the attesting height (and the state
+/// root the new set is claimed to come from); the set hash is
+/// [`TrackedValidatorSet::hash`]. A signature over this payload
+/// cannot be replayed for a different set, a different header,
+/// or a different chain.
+pub fn set_update_attestation_payload(
+    chain_id: u64,
+    voter: &Address,
+    header_hash: &Hash,
+    new_set_hash: &Hash,
+) -> Vec<u8> {
+    let mut out = SET_UPDATE_ATTESTATION_DOMAIN.to_vec();
+    put_u64(&mut out, chain_id);
+    put_fixed(&mut out, &voter.0);
+    put_fixed(&mut out, &header_hash.0);
+    put_fixed(&mut out, &new_set_hash.0);
+    out
 }
 
 /// Light-client verification failures.
@@ -933,13 +1089,48 @@ impl<'a> LightClient<'a> {
         header: &BlockHeader,
         proof: &FinalityProof,
     ) -> Result<(), LightClientError> {
-        if proof.precommits.is_empty() {
+        let block_hash = header.hash();
+        self.verify_quorum(&proof.precommits, |voter| {
+            vote_signing_payload(self.set.chain_id, voter, header.height, proof.round, &block_hash)
+        })
+    }
+
+    /// Verify a set-update attestation (audit fix E-09): a
+    /// quorum of the tracked set must have signed the payload
+    /// binding `new_set`'s hash to `header`'s hash. This is
+    /// the check that makes a set update authorized by the set
+    /// it replaces rather than by whoever submits it: a public
+    /// finalized header and its finality proof are NOT enough
+    /// to install an arbitrary set.
+    pub fn verify_set_attestation(
+        &self,
+        header: &BlockHeader,
+        new_set: &TrackedValidatorSet,
+        attestation: &SetUpdateAttestation,
+    ) -> Result<(), LightClientError> {
+        let header_hash = header.hash();
+        let new_set_hash = new_set.hash();
+        self.verify_quorum(&attestation.precommits, |voter| {
+            set_update_attestation_payload(self.set.chain_id, voter, &header_hash, &new_set_hash)
+        })
+    }
+
+    /// Shared quorum tally: every precommit's key must derive
+    /// to its voter, the voter must be in the tracked set, and
+    /// the signature must verify over `payload_for(voter)`;
+    /// distinct voters' power must reach the quorum threshold.
+    /// One vote per voter: duplicates do not add power.
+    fn verify_quorum(
+        &self,
+        precommits: &[LightPrecommit],
+        payload_for: impl Fn(&Address) -> Vec<u8>,
+    ) -> Result<(), LightClientError> {
+        if precommits.is_empty() {
             return Err(LightClientError::EmptyProof);
         }
-        let block_hash = header.hash();
         let mut power: u128 = 0;
         let mut seen = BTreeSet::new();
-        for pre in &proof.precommits {
+        for pre in precommits {
             let derived = Address::from_pubkey(&pre.public_key);
             if derived != pre.voter {
                 return Err(LightClientError::SignerMismatch {
@@ -950,13 +1141,7 @@ impl<'a> LightClient<'a> {
             if !self.set.contains(&pre.voter) {
                 return Err(LightClientError::UnknownVoter);
             }
-            let payload = vote_signing_payload(
-                self.set.chain_id,
-                &pre.voter,
-                header.height,
-                proof.round,
-                &block_hash,
-            );
+            let payload = payload_for(&pre.voter);
             let verifying_key = ed25519_dalek::VerifyingKey::from_bytes(&pre.public_key)
                 .map_err(|_| LightClientError::InvalidPublicKey)?;
             let signature = ed25519_dalek::Signature::from_bytes(&pre.signature);
@@ -1088,18 +1273,25 @@ pub enum BridgeOp {
     /// source block whose state root commits it — and
     /// `finality` is that header's precommit proof, verified
     /// in-state against the set currently tracked for
-    /// `src_chain_id`. The update advances the tracked set
-    /// (its `as_of_height` must be newer than the tracked
-    /// set's), so a stale set can be refreshed without any set
-    /// change on the source chain: the same validators with a
-    /// newer `as_of_height` is a valid update. Permissionless:
-    /// anyone may submit it; the proof is what authorizes it,
-    /// not the sender.
+    /// `src_chain_id`. `set_attestation` is the tracked set's
+    /// quorum signature over the new set's hash bound to that
+    /// header (audit fix E-09): the finality proof alone
+    /// attests only the header, and a public header must never
+    /// be enough to install an arbitrary set. The update
+    /// advances the tracked set (its `as_of_height` must be
+    /// newer than the tracked set's), so a stale set can be
+    /// refreshed without any set change on the source chain:
+    /// the same validators with a newer `as_of_height` is a
+    /// valid update (its attestation signs the same set hash
+    /// for the newer header). Permissionless: anyone may
+    /// submit it; the proofs are what authorize it, not the
+    /// sender.
     SetUpdate {
         src_chain_id: u64,
         new_set: TrackedValidatorSet,
         header: BlockHeader,
         finality: FinalityProof,
+        set_attestation: SetUpdateAttestation,
     },
 }
 
@@ -1165,12 +1357,16 @@ impl BridgeOp {
                 new_set,
                 header,
                 finality,
+                set_attestation,
             } => {
                 put_u8(&mut out, 0x04);
                 put_u64(&mut out, *src_chain_id);
                 out.extend_from_slice(&new_set.encode());
                 out.extend_from_slice(&header.encode());
                 out.extend_from_slice(&finality.encode());
+                // Appended last (audit fix E-09): the attestation
+                // is a wire-format addition to the SetUpdate body.
+                out.extend_from_slice(&set_attestation.encode());
             }
         }
         out
@@ -1210,6 +1406,7 @@ impl BridgeOp {
                 new_set: TrackedValidatorSet::decode_from(r)?,
                 header: BlockHeader::decode_from(r)?,
                 finality: FinalityProof::decode_from(r)?,
+                set_attestation: SetUpdateAttestation::decode_from(r)?,
             }),
             _ => Err(DecodeError::InvalidValue("unknown bridge op tag")),
         }
@@ -1353,6 +1550,7 @@ mod tests {
             new_set: tracked_set(1, 0),
             header,
             finality: FinalityProof::default(),
+            set_attestation: SetUpdateAttestation::default(),
         };
         assert_eq!(
             BridgeOp::decode_from(&mut Reader::new(&set_op.encode())).unwrap(),

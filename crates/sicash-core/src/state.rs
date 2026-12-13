@@ -49,7 +49,7 @@ use crate::merkle::verify_merkle_proof;
 use crate::stake::{EpochRecord, ValidatorRecord, UNBONDING_DELAY_EPOCHS};
 use crate::types::{
     Address, Amount, Block, DisputeReason, Hash, SignatureError, SignedTransaction, Transaction,
-    TxBody, ValidationError, VcrOp,
+    TxBody, ValidationError, VcrOp, MAX_BLOCK_TXS, PROTOCOL_VERSION,
 };
 use crate::vcr::{
     verify_claim, ClaimRecord, ClaimRejectReason, ClaimStatus, TaskKind, TaskRecord, TaskStatus,
@@ -126,16 +126,6 @@ impl BurnLedgers {
         }
     }
 
-    /// Add `amount` to one category's ledger.
-    fn add(&mut self, category: BurnCategory, amount: Amount) -> Result<(), StateError> {
-        let slot = match category {
-            BurnCategory::Mining => &mut self.mining,
-            BurnCategory::Fee => &mut self.fee,
-            BurnCategory::Bridge => &mut self.bridge,
-        };
-        *slot = slot.checked_add(amount).ok_or(StateError::AmountOverflow)?;
-        Ok(())
-    }
 }
 
 /// The full ledger state (Phase 1).
@@ -152,6 +142,24 @@ impl BurnLedgers {
 /// audit records. Also committed to by the state root.
 #[derive(Clone, Debug)]
 pub struct State {
+    /// The chain this state belongs to (audit fix E-10). A
+    /// genesis parameter: set at chain creation from the
+    /// genesis chain id and never changed afterwards. Bridge
+    /// transitions check against it (a mint/release must name
+    /// this chain as its destination; a lock/burn must name
+    /// it as its source), and signed transactions must be
+    /// signed under it.
+    ///
+    /// Deliberately NOT part of `State::encode` (so not
+    /// committed to by the state root): the chain id is
+    /// already bound by every block header and every signature
+    /// payload, and the fork-snapshot tooling (ADR-095) relies
+    /// on the same state bytes rebuilding to the same root
+    /// under a fork's new chain id. `State::default` carries
+    /// `DEV_CHAIN_ID`; every production state sets it from
+    /// genesis (`Genesis::into_state`, and the fork-genesis
+    /// restore path in the node).
+    pub chain_id: u64,
     /// Accounts, ordered by address. `BTreeMap` ordering is what makes
     /// the state root independent of insertion order.
     pub accounts: BTreeMap<Address, Account>,
@@ -268,6 +276,10 @@ pub struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
+            // The dev chain (audit fix E-10): a default state
+            // is a test/dev state; production states set the
+            // chain id from genesis in `Genesis::into_state`.
+            chain_id: crate::types::DEV_CHAIN_ID,
             accounts: BTreeMap::new(),
             validators: BTreeMap::new(),
             current_epoch: 0,
@@ -323,6 +335,23 @@ pub enum StateError {
     InvalidTransaction(ValidationError),
     /// Checked arithmetic overflowed (recipient balance or burn total).
     AmountOverflow,
+    /// The sender's nonce is `u64::MAX` and cannot be consumed
+    /// (audit fixes E-06/E-14): the transaction is rejected
+    /// instead of wrapping the nonce to zero and replaying the
+    /// account's history.
+    NonceOverflow,
+    /// The transaction was signed under a different chain id
+    /// than this state's chain (audit fix E-10): a signature
+    /// for another chain never applies here, whatever chain id
+    /// the caller claims to have verified it under.
+    WrongChainId { expected: u64, got: u64 },
+    /// A verified claim's mining burn cannot be paid in full
+    /// (audit fix E-04): the claimant's spendable balance is
+    /// below the per-solution burn, so the verification is
+    /// rejected and no point is awarded. The burn is the
+    /// anti-spam cost of a solution (ADR-072); it is never
+    /// capped down to what the claimant happens to hold.
+    ClaimantCannotPayBurn { balance: u128, needed: u128 },
     /// The transaction's signature did not verify.
     InvalidSignature(SignatureError),
     /// No validator record exists for this address.
@@ -440,6 +469,14 @@ pub enum StateError {
     /// header that does not match the set it claims to attest.
     /// The detail names the failed check.
     BridgeSetUpdateInvalid(&'static str),
+    /// A set update's attestation did not verify against the
+    /// tracked validator set (audit fix E-09): the tracked
+    /// set's quorum did not sign this new set's hash for this
+    /// header. The detail names the failed check. A finalized
+    /// header with a valid finality proof but no attestation
+    /// for the claimed set fails here — that is the takeover
+    /// this error exists to refuse.
+    BridgeSetAttestationInvalid(&'static str),
 }
 
 impl std::fmt::Display for StateError {
@@ -454,6 +491,16 @@ impl std::fmt::Display for StateError {
             }
             StateError::InvalidTransaction(e) => write!(f, "invalid transaction: {e}"),
             StateError::AmountOverflow => write!(f, "amount overflow"),
+            StateError::NonceOverflow => write!(f, "nonce overflow: account nonce is u64::MAX"),
+            StateError::WrongChainId { expected, got } => {
+                write!(f, "wrong chain id: expected {expected}, got {got}")
+            }
+            StateError::ClaimantCannotPayBurn { balance, needed } => {
+                write!(
+                    f,
+                    "claimant cannot pay the mining burn: have {balance}, need {needed}"
+                )
+            }
             StateError::InvalidSignature(e) => write!(f, "invalid signature: {e}"),
             StateError::UnknownValidator => write!(f, "validator does not exist"),
             StateError::InsufficientBondedStake { bonded, needed } => {
@@ -574,6 +621,9 @@ impl std::fmt::Display for StateError {
             StateError::BridgeSetUpdateInvalid(detail) => {
                 write!(f, "bridge set update invalid: {detail}")
             }
+            StateError::BridgeSetAttestationInvalid(detail) => {
+                write!(f, "bridge set attestation invalid: {detail}")
+            }
         }
     }
 }
@@ -610,6 +660,17 @@ pub struct BlockReceipt {
 pub enum BlockError {
     /// The header's chain id does not match the expected chain.
     WrongChainId { expected: u64, got: u64 },
+    /// The header's protocol version is not this binary's
+    /// `PROTOCOL_VERSION` (audit fix E-07): exact equality, the
+    /// same rule consensus applies at proposal validation,
+    /// enforced again here so no adoption path can apply a
+    /// foreign-version block.
+    WrongProtocolVersion { expected: u32, got: u32 },
+    /// The block carries more transactions than
+    /// `MAX_BLOCK_TXS` (audit fix E-07): rejected before any
+    /// transaction is applied, so an oversized block cannot
+    /// amplify validation work.
+    TooManyTransactions { count: usize, max: usize },
     /// The header's height does not follow the previous block.
     WrongHeight { expected: u64, got: u64 },
     /// The header's prev-hash does not match the previous block.
@@ -641,6 +702,12 @@ impl std::fmt::Display for BlockError {
         match self {
             BlockError::WrongChainId { expected, got } => {
                 write!(f, "wrong chain id: expected {expected}, got {got}")
+            }
+            BlockError::WrongProtocolVersion { expected, got } => {
+                write!(f, "wrong protocol version: expected {expected}, got {got}")
+            }
+            BlockError::TooManyTransactions { count, max } => {
+                write!(f, "block has {count} transactions, over the maximum {max}")
             }
             BlockError::WrongHeight { expected, got } => {
                 write!(f, "wrong height: expected {expected}, got {got}")
@@ -693,6 +760,10 @@ impl State {
     ///  || transition_stake_threshold(u64 BE)
     ///  || transition_height_threshold(u64 BE)
     ///  || issued_total(u128 BE)`.
+    ///
+    /// The chain id is NOT encoded (see the `chain_id` field
+    /// doc): the fork-snapshot equality check across a fork
+    /// boundary depends on it.
     ///
     /// New fields are always APPENDED at the end, so the encoding
     /// only grows: the Phase 12 `slashed_total` (ADR-060) is NOT
@@ -812,14 +883,22 @@ impl State {
     }
 
     /// Apply a transaction: a transfer, a VCR operation, a
-    /// bridge operation, or a bond (Phase 10, ADR-051).
+    /// bridge operation, a bond (Phase 10, ADR-051), or an
+    /// unbond / complete-unbond (audit fix E-05).
     /// Rules, in order:
     /// 1. The transaction must be semantically valid.
-    /// 2. The sender account must exist.
-    /// 3. The transaction nonce must equal the sender's nonce.
+    /// 2. The sender account must exist — except for
+    ///    unbond/complete-unbond, where a validator record
+    ///    suffices (a miner-only validator may hold no account
+    ///    yet; its first unbond transaction creates one).
+    /// 3. The transaction nonce must equal the sender's nonce
+    ///    (0 for a not-yet-created account).
     /// 4. Body-specific rules (transfer: balance covers the
     ///    amount; bond: balance covers the amount and the key
-    ///    derives to the sender; VCR: see `apply_vcr_op`).
+    ///    derives to the sender; unbond: bonded stake covers
+    ///    the amount and no unbond is pending; complete-unbond:
+    ///    a pending unbond has matured; VCR: see
+    ///    `apply_vcr_op`).
     /// 5. On success the sender's nonce is consumed (exactly once)
     ///    and the body is applied; the recipient is credited
     ///    (created if it does not exist) for transfers.
@@ -829,33 +908,67 @@ impl State {
     /// `apply_signed_transaction`. Blocks always use the signed path.
     pub fn apply_transaction(&mut self, tx: &Transaction) -> Result<Receipt, StateError> {
         tx.validate().map_err(StateError::InvalidTransaction)?;
-        let sender = self
-            .accounts
-            .get(&tx.sender)
-            .ok_or(StateError::UnknownSender)?;
-        if tx.nonce != sender.nonce {
+        // The sender's nonce is the stored account nonce, or 0
+        // when no account exists yet. A missing account is an
+        // error for every body EXCEPT unbond/complete-unbond
+        // (audit fix E-05): a miner whose PoW rewards auto-bonded
+        // holds a validator record but may hold no account, and
+        // its unbond transactions are how the account comes to
+        // exist (nonce 0, consumed to 1 on first use — replay
+        // protection is the nonce equality below, account or
+        // not).
+        let account_exists = self.accounts.contains_key(&tx.sender);
+        let sender_nonce = self.nonce(&tx.sender);
+        if tx.nonce != sender_nonce {
             return Err(StateError::NonceMismatch {
-                expected: sender.nonce,
+                expected: sender_nonce,
                 got: tx.nonce,
             });
         }
+        // The consumed nonce, computed before any mutation
+        // (audit fixes E-06/E-14): a nonce of u64::MAX rejects
+        // the transaction instead of wrapping.
+        let new_nonce = sender_nonce
+            .checked_add(1)
+            .ok_or(StateError::NonceOverflow)?;
         match &tx.body {
             TxBody::Transfer { recipient, amount } => {
-                if sender.balance.0 < amount.0 {
+                if !account_exists {
+                    return Err(StateError::UnknownSender);
+                }
+                let sender_balance = self.balance(&tx.sender);
+                if sender_balance.0 < amount.0 {
                     return Err(StateError::InsufficientBalance {
-                        balance: sender.balance.0,
+                        balance: sender_balance.0,
                         needed: amount.0,
                     });
                 }
-                let new_recipient_balance = self
-                    .balance(recipient)
-                    .checked_add(*amount)
+                // Debit first, then credit from the POST-debit
+                // balance (audit fix E-03): computing the
+                // recipient's new balance before the debit made
+                // a self-transfer mint `amount` out of thin air
+                // (the credit overwrote the debit). Crediting
+                // the post-debit balance makes a self-transfer
+                // net zero — debit and credit cancel, only the
+                // nonce moves. Both balances are computed before
+                // any mutation (audit fix E-06).
+                let new_sender_balance = sender_balance
+                    .checked_sub(*amount)
                     .ok_or(StateError::AmountOverflow)?;
+                let new_recipient_balance = if recipient == &tx.sender {
+                    new_sender_balance
+                        .checked_add(*amount)
+                        .ok_or(StateError::AmountOverflow)?
+                } else {
+                    self.balance(recipient)
+                        .checked_add(*amount)
+                        .ok_or(StateError::AmountOverflow)?
+                };
 
                 // All checks passed; mutate.
                 let sender_acc = self.accounts.get_mut(&tx.sender).unwrap();
-                sender_acc.balance = sender_acc.balance.checked_sub(*amount).unwrap();
-                sender_acc.nonce += 1;
+                sender_acc.balance = new_sender_balance;
+                sender_acc.nonce = new_nonce;
                 self.accounts.entry(*recipient).or_default().balance = new_recipient_balance;
 
                 Ok(Receipt {
@@ -878,7 +991,44 @@ impl State {
                 // not `bond`'s synthetic record hash.
                 self.bond(&tx.sender, pubkey, *amount)?;
                 let sender_acc = self.accounts.get_mut(&tx.sender).unwrap();
-                sender_acc.nonce += 1;
+                sender_acc.nonce = new_nonce;
+                Ok(Receipt {
+                    tx_hash: tx.hash(),
+                    state_root: self.state_root(),
+                })
+            }
+            TxBody::Unbond { amount } => {
+                // Audit fix E-05: the unbond transaction.
+                // `State::unbond` moves the amount from bonded
+                // to unbonding stake; it does NOT consume the
+                // nonce, so this arm consumes it exactly once
+                // on success (creating the account for a
+                // miner-only validator — see the account note
+                // at the top of this function). A sender with
+                // neither an account nor a validator record has
+                // no identity to unbond from.
+                if !account_exists && !self.validators.contains_key(&tx.sender) {
+                    return Err(StateError::UnknownSender);
+                }
+                self.unbond(&tx.sender, *amount)?;
+                self.accounts.entry(tx.sender).or_default().nonce = new_nonce;
+                Ok(Receipt {
+                    tx_hash: tx.hash(),
+                    state_root: self.state_root(),
+                })
+            }
+            TxBody::CompleteUnbond => {
+                // Audit fix E-05: the complete-unbond
+                // transaction. `State::complete_unbond` returns
+                // the matured amount to the spendable balance
+                // (creating the account if the validator never
+                // had one); this arm consumes the nonce exactly
+                // once on success.
+                if !account_exists && !self.validators.contains_key(&tx.sender) {
+                    return Err(StateError::UnknownSender);
+                }
+                self.complete_unbond(&tx.sender)?;
+                self.accounts.entry(tx.sender).or_default().nonce = new_nonce;
                 Ok(Receipt {
                     tx_hash: tx.hash(),
                     state_root: self.state_root(),
@@ -925,6 +1075,12 @@ impl State {
         if !self.accounts.contains_key(sender) {
             return Err(StateError::UnknownSender);
         }
+        // The consumed nonce, computed before any mutation
+        // (audit fixes E-06/E-14).
+        let new_nonce = self
+            .nonce(sender)
+            .checked_add(1)
+            .ok_or(StateError::NonceOverflow)?;
         let record_hash = match op {
             VcrOp::TaskCreate { spec } => {
                 spec.validate().map_err(|msg| {
@@ -1011,15 +1167,63 @@ impl State {
                 match verify_claim(&task_clone, &evidence) {
                     Ok(()) => {
                         let epoch = self.current_epoch;
+                        // Phase 12 (ADR-072/073) mining burn,
+                        // audit fix E-04: a flat 500 per solution,
+                        // suspended for the first 4 epochs
+                        // (ADR-066: N = dispute window 2 + 2) and
+                        // effective from epoch 4. The burn is the
+                        // anti-spam COST of a solution, so it must
+                        // be payable in full before any point is
+                        // awarded: a claimant whose spendable
+                        // balance is below the due amount cannot
+                        // verify a claim at all. (The old rule
+                        // capped the charge at the balance, so a
+                        // zero-balance claimant earned points for
+                        // free and the anti-spam was void.) The
+                        // claim stays `Submitted` on this error —
+                        // fund the claimant and verify again.
+                        let burn_charge: u128 = if crate::epoch::is_burn_effective(epoch) {
+                            let due = crate::payout::BURN_PER_SOLUTION as u128;
+                            let balance = self.balance(&claimant).0;
+                            if balance < due {
+                                return Err(StateError::ClaimantCannotPayBurn {
+                                    balance,
+                                    needed: due,
+                                });
+                            }
+                            due
+                        } else {
+                            0
+                        };
+                        // Every checked value is computed BEFORE
+                        // any mutation (audit fix E-06): points,
+                        // bucket, claimant balance, burn total.
+                        // From the first assignment below, nothing
+                        // can fail.
+                        let new_points = self
+                            .points(&claimant)
+                            .checked_add(POINTS_PER_VERIFIED_CLAIM)
+                            .ok_or(StateError::AmountOverflow)?;
+                        let new_bucket = self
+                            .points_in_epoch(epoch, &claimant)
+                            .checked_add(POINTS_PER_VERIFIED_CLAIM)
+                            .ok_or(StateError::AmountOverflow)?;
+                        let new_claimant_balance = self
+                            .balance(&claimant)
+                            .checked_sub(Amount(burn_charge))
+                            .ok_or(StateError::AmountOverflow)?;
+                        let new_mining_burn = self
+                            .burns
+                            .mining
+                            .checked_add(Amount(burn_charge))
+                            .ok_or(StateError::AmountOverflow)?;
+                        // All checks passed; mutate.
                         let claim = self.claims.get_mut(claim_id).unwrap();
                         claim.status = ClaimStatus::Verified;
                         claim.verified_by = Some(*sender);
                         claim.verified_epoch = Some(epoch);
                         claim.points_awarded = POINTS_PER_VERIFIED_CLAIM;
-                        let entry = self.points.entry(claimant).or_insert(0);
-                        *entry = entry
-                            .checked_add(POINTS_PER_VERIFIED_CLAIM)
-                            .ok_or(StateError::AmountOverflow)?;
+                        self.points.insert(claimant, new_points);
                         // Phase 5 (ADR-025/ADR-030): a verified
                         // claim is one point in the claimant's
                         // bucket for this epoch. It counts toward
@@ -1036,33 +1240,14 @@ impl State {
                         } else {
                             self.solutions_in_epoch
                         };
-                        let bucket = self.epoch_points.entry((epoch, claimant)).or_insert(0);
-                        *bucket = bucket
-                            .checked_add(POINTS_PER_VERIFIED_CLAIM)
-                            .ok_or(StateError::AmountOverflow)?;
-                        // Phase 12 (ADR-072/073): mining burn — a
-                        // flat 500 per solution submitted, charged
-                        // through BurnCategory::Mining and capped by
-                        // the claimant's spendable balance (a miner
-                        // can never be charged more than they hold).
-                        // Burn is suspended for the first 4 epochs
-                        // (ADR-066: N = dispute window 2 + 2) and
-                        // effective from epoch 4. One verified claim
-                        // is one solution (ADR-021), so one burn
-                        // charge per verified claim. A zero balance
-                        // charges zero (no error: the claim still
-                        // verifies).
-                        if crate::epoch::is_burn_effective(epoch) {
-                            let due = crate::payout::BURN_PER_SOLUTION as u128;
-                            let charge = due.min(self.balance(&claimant).0);
-                            if charge > 0 {
-                                let acc = self.accounts.get_mut(&claimant).unwrap();
-                                acc.balance = acc
-                                    .balance
-                                    .checked_sub(Amount(charge))
-                                    .unwrap_or(Amount::ZERO);
-                                self.burns.add(BurnCategory::Mining, Amount(charge))?;
-                            }
+                        self.epoch_points.insert((epoch, claimant), new_bucket);
+                        if burn_charge > 0 {
+                            // The claimant's account exists: the
+                            // balance check above required at
+                            // least `burn_charge` spendable.
+                            let acc = self.accounts.get_mut(&claimant).unwrap();
+                            acc.balance = new_claimant_balance;
+                            self.burns.mining = new_mining_burn;
                         }
                         let task = self.tasks.get_mut(&task_id).unwrap();
                         task.status = TaskStatus::Closed;
@@ -1112,7 +1297,12 @@ impl State {
                     // verification epoch, so the fallback can only
                     // close the window early, never extend it).
                     let verified_epoch = claim.verified_epoch.unwrap_or(claim.created_epoch);
-                    if self.current_epoch > verified_epoch + DISPUTE_WINDOW_EPOCHS {
+                    // Saturating: an epoch near u64::MAX (only
+                    // from a crafted snapshot) must not panic
+                    // the comparison (audit fix E-14).
+                    if self.current_epoch
+                        > verified_epoch.saturating_add(DISPUTE_WINDOW_EPOCHS)
+                    {
                         return Err(StateError::DisputeWindowClosed {
                             verified_epoch,
                             current_epoch: self.current_epoch,
@@ -1179,9 +1369,10 @@ impl State {
                 *claim_id
             }
         };
-        // Consume the sender's nonce exactly once, on success.
+        // Consume the sender's nonce exactly once, on success
+        // (the checked value computed at entry).
         let sender_acc = self.accounts.get_mut(sender).unwrap();
-        sender_acc.nonce += 1;
+        sender_acc.nonce = new_nonce;
         Ok(Receipt {
             tx_hash: record_hash,
             state_root: self.state_root(),
@@ -1228,13 +1419,24 @@ impl State {
     ///   in-state the same way as a mint's.
     /// - `SetUpdate`: replaces the tracked validator set for a
     ///   source chain with a newer one, proven by a finality
-    ///   proof against the set it replaces (Phase 10, ADR-055).
-    ///   The first set for a chain is a genesis trust anchor,
-    ///   never a transaction.
+    ///   proof AND a set attestation against the set it
+    ///   replaces (Phase 10, ADR-055; audit fix E-09). The
+    ///   first set for a chain is a genesis trust anchor, never
+    ///   a transaction.
     ///
-    /// Every successful op ends with `check_invariant`: the
-    /// supply invariant is enforced in the transition, not just
-    /// in tests.
+    /// Chain binding (audit fix E-10): a lock/burn must name
+    /// THIS chain as its source, and a mint/release message
+    /// must name this chain as its destination — checked
+    /// against `self.chain_id` in the transition, so the same
+    /// lock cannot mint on two destinations and a burn cannot
+    /// release against another chain's pool.
+    ///
+    /// Every op proves the supply invariant on its computed
+    /// post-transition totals BEFORE mutating (audit fix E-06),
+    /// then ends with `check_invariant` as a belt-and-braces
+    /// re-check: the invariant is enforced in the transition,
+    /// not just in tests, and a failing op leaves the state
+    /// exactly as it was.
     pub fn apply_bridge_op(
         &mut self,
         sender: &Address,
@@ -1246,6 +1448,12 @@ impl State {
         if !self.accounts.contains_key(sender) {
             return Err(StateError::UnknownSender);
         }
+        // The consumed nonce, computed before any mutation
+        // (audit fixes E-06/E-14).
+        let new_nonce = self
+            .nonce(sender)
+            .checked_add(1)
+            .ok_or(StateError::NonceOverflow)?;
         let record_hash = match op {
             BridgeOp::Lock {
                 src_chain_id,
@@ -1260,6 +1468,18 @@ impl State {
                     return Err(StateError::InvalidTransaction(
                         ValidationError::InvalidBridgeOp(
                             "source and destination chains must differ",
+                        ),
+                    ));
+                }
+                // Chain binding (audit fix E-10): the native is
+                // locked HERE, so this chain must be the source
+                // the message names. A lock claiming another
+                // source chain would record value against a
+                // chain that never held it.
+                if *src_chain_id != self.chain_id {
+                    return Err(StateError::InvalidTransaction(
+                        ValidationError::InvalidBridgeOp(
+                            "lock source chain is not this chain",
                         ),
                     ));
                 }
@@ -1285,19 +1505,37 @@ impl State {
                     // the same lock can never be recorded twice.
                     return Err(StateError::BridgeMessageAlreadyProcessed { id });
                 }
-                // All checks passed; mutate.
-                let sender_acc = self.accounts.get_mut(sender).unwrap();
-                sender_acc.balance = sender_acc.balance.checked_sub(*amount).unwrap();
-                self.bridge.locked_total = self
+                // Every checked value and the post-transition
+                // invariant, computed before any mutation
+                // (audit fix E-06).
+                let new_sender_balance = balance
+                    .checked_sub(*amount)
+                    .ok_or(StateError::AmountOverflow)?;
+                let new_locked_total = self
                     .bridge
                     .locked_total
                     .checked_add(*amount)
                     .ok_or(StateError::AmountOverflow)?;
-                self.bridge.locked_cumulative = self
+                let new_locked_cumulative = self
                     .bridge
                     .locked_cumulative
                     .checked_add(*amount)
                     .ok_or(StateError::AmountOverflow)?;
+                if !Self::bridge_invariant_holds(
+                    new_locked_total,
+                    new_locked_cumulative,
+                    self.bridge.released_total,
+                    self.bridge.minted_total,
+                    self.bridge.locked_seen,
+                    self.wrapped_sum().ok_or(StateError::BridgeInvariantViolated)?,
+                ) {
+                    return Err(StateError::BridgeInvariantViolated);
+                }
+                // All checks passed; mutate.
+                let sender_acc = self.accounts.get_mut(sender).unwrap();
+                sender_acc.balance = new_sender_balance;
+                self.bridge.locked_total = new_locked_total;
+                self.bridge.locked_cumulative = new_locked_cumulative;
                 self.bridge.locks.insert(
                     id,
                     BridgeLockRecord {
@@ -1357,17 +1595,34 @@ impl State {
                         amount: message.amount.0,
                     });
                 }
+                // The recipient's new wrapped balance and the
+                // post-transition invariant, computed before any
+                // mutation (audit fix E-06).
+                let new_recipient_wrapped = self
+                    .bridge
+                    .wrapped_balance(&message.recipient)
+                    .checked_add(message.amount)
+                    .ok_or(StateError::AmountOverflow)?;
+                let new_wrapped_sum = self
+                    .wrapped_sum()
+                    .and_then(|s| s.checked_add(message.amount.0))
+                    .ok_or(StateError::BridgeInvariantViolated)?;
+                if !Self::bridge_invariant_holds(
+                    self.bridge.locked_total,
+                    self.bridge.locked_cumulative,
+                    self.bridge.released_total,
+                    new_minted,
+                    new_locked_seen,
+                    new_wrapped_sum,
+                ) {
+                    return Err(StateError::BridgeInvariantViolated);
+                }
                 // All checks passed; mutate.
                 self.bridge.locked_seen = new_locked_seen;
                 self.bridge.minted_total = new_minted;
-                let entry = self
-                    .bridge
+                self.bridge
                     .wrapped
-                    .entry(message.recipient)
-                    .or_insert(Amount::ZERO);
-                *entry = entry
-                    .checked_add(message.amount)
-                    .ok_or(StateError::AmountOverflow)?;
+                    .insert(message.recipient, new_recipient_wrapped);
                 self.bridge.processed.insert(id);
                 self.bridge.check_invariant()?;
                 id
@@ -1385,6 +1640,16 @@ impl State {
                     return Err(StateError::InvalidTransaction(
                         ValidationError::InvalidBridgeOp(
                             "source and destination chains must differ",
+                        ),
+                    ));
+                }
+                // Chain binding (audit fix E-10): the wrapped is
+                // burned HERE, so this chain must be the source
+                // the message names.
+                if *src_chain_id != self.chain_id {
+                    return Err(StateError::InvalidTransaction(
+                        ValidationError::InvalidBridgeOp(
+                            "burn source chain is not this chain",
                         ),
                     ));
                 }
@@ -1407,17 +1672,38 @@ impl State {
                 if self.bridge.burns.contains_key(&id) {
                     return Err(StateError::BridgeMessageAlreadyProcessed { id });
                 }
-                // All checks passed; mutate.
-                let entry = self.bridge.wrapped.get_mut(sender).unwrap();
-                *entry = entry.checked_sub(*amount).unwrap();
-                if entry.0 == 0 {
-                    self.bridge.wrapped.remove(sender);
-                }
-                self.bridge.minted_total = self
+                // Every checked value and the post-transition
+                // invariant, computed before any mutation
+                // (audit fix E-06).
+                let new_sender_wrapped = balance
+                    .checked_sub(*amount)
+                    .ok_or(StateError::AmountOverflow)?;
+                let new_minted = self
                     .bridge
                     .minted_total
                     .checked_sub(*amount)
                     .ok_or(StateError::BridgeInvariantViolated)?;
+                let new_wrapped_sum = self
+                    .wrapped_sum()
+                    .and_then(|s| s.checked_sub(amount.0))
+                    .ok_or(StateError::BridgeInvariantViolated)?;
+                if !Self::bridge_invariant_holds(
+                    self.bridge.locked_total,
+                    self.bridge.locked_cumulative,
+                    self.bridge.released_total,
+                    new_minted,
+                    self.bridge.locked_seen,
+                    new_wrapped_sum,
+                ) {
+                    return Err(StateError::BridgeInvariantViolated);
+                }
+                // All checks passed; mutate.
+                if new_sender_wrapped.0 == 0 {
+                    self.bridge.wrapped.remove(sender);
+                } else {
+                    self.bridge.wrapped.insert(*sender, new_sender_wrapped);
+                }
+                self.bridge.minted_total = new_minted;
                 self.bridge.burns.insert(
                     id,
                     BridgeBurnRecord {
@@ -1471,17 +1757,31 @@ impl State {
                         amount: message.amount.0,
                     });
                 }
-                // All checks passed; mutate.
-                self.bridge.locked_total = self
+                // Every checked value and the post-transition
+                // invariant, computed before any mutation
+                // (audit fix E-06).
+                let new_locked_total = self
                     .bridge
                     .locked_total
                     .checked_sub(message.amount)
                     .ok_or(StateError::BridgeInvariantViolated)?;
-                self.bridge.released_total = new_released;
                 let new_balance = self
                     .balance(&message.recipient)
                     .checked_add(message.amount)
                     .ok_or(StateError::AmountOverflow)?;
+                if !Self::bridge_invariant_holds(
+                    new_locked_total,
+                    self.bridge.locked_cumulative,
+                    new_released,
+                    self.bridge.minted_total,
+                    self.bridge.locked_seen,
+                    self.wrapped_sum().ok_or(StateError::BridgeInvariantViolated)?,
+                ) {
+                    return Err(StateError::BridgeInvariantViolated);
+                }
+                // All checks passed; mutate.
+                self.bridge.locked_total = new_locked_total;
+                self.bridge.released_total = new_released;
                 self.accounts.entry(message.recipient).or_default().balance = new_balance;
                 self.bridge.processed.insert(id);
                 self.bridge.check_invariant()?;
@@ -1492,6 +1792,7 @@ impl State {
                 new_set,
                 header,
                 finality,
+                set_attestation,
             } => {
                 // The light-client set update (Phase 10, ADR-055,
                 // Q-20): replace the tracked validator set for a
@@ -1516,10 +1817,16 @@ impl State {
                 //    precommits verify against the currently
                 //    tracked set. No staleness check here — a
                 //    stale set is exactly what an update refreshes.
-                // The state machine cannot check that the claimed
-                // new set is the set the header's state root
-                // commits (it holds no source state); the trust is
-                // the old set's quorum over the header (ADR-055).
+                // 6. The OLD set attests THIS new set for THIS
+                //    header (audit fix E-09): quorum signatures
+                //    over the payload binding the new set's hash
+                //    to the header's hash. The state machine
+                //    cannot recompute the set from the header's
+                //    state root (it holds no source state), so
+                //    the binding is the old set's own signature
+                //    over the set it is handing over to — a
+                //    public finalized header alone installs
+                //    nothing.
                 let tracked = self.bridge.tracked_sets.get(src_chain_id).ok_or(
                     StateError::BridgeNoTrackedValidatorSet {
                         chain_id: *src_chain_id,
@@ -1584,6 +1891,51 @@ impl State {
                             unreachable!("set updates verify finality without the staleness check")
                         }
                     })?;
+                // Check 6 (audit fix E-09): the tracked set's
+                // quorum attests this exact new set for this
+                // exact header. Without it, anyone holding the
+                // public header + finality proof above could
+                // install a set of their own choosing.
+                client
+                    .verify_set_attestation(header, new_set, set_attestation)
+                    .map_err(|e| match e {
+                        crate::bridge::LightClientError::EmptyProof => {
+                            StateError::BridgeSetAttestationInvalid("set attestation is empty")
+                        }
+                        crate::bridge::LightClientError::BadSignature => {
+                            StateError::BridgeSetAttestationInvalid(
+                                "a set attestation signature does not verify",
+                            )
+                        }
+                        crate::bridge::LightClientError::SignerMismatch { .. } => {
+                            StateError::BridgeSetAttestationInvalid(
+                                "a set attestation public key does not derive to its voter",
+                            )
+                        }
+                        crate::bridge::LightClientError::InvalidPublicKey => {
+                            StateError::BridgeSetAttestationInvalid(
+                                "a set attestation public key is not a valid Ed25519 point",
+                            )
+                        }
+                        crate::bridge::LightClientError::UnknownVoter => {
+                            StateError::BridgeSetAttestationInvalid(
+                                "a set attestation comes from outside the tracked validator set",
+                            )
+                        }
+                        crate::bridge::LightClientError::NoQuorum { .. } => {
+                            StateError::BridgeSetAttestationInvalid(
+                                "set attestation power does not reach quorum",
+                            )
+                        }
+                        crate::bridge::LightClientError::StaleSet { .. } => {
+                            unreachable!("set attestations verify without the staleness check")
+                        }
+                    })?;
+                // The invariant on the CURRENT totals, checked
+                // before mutating (audit fix E-06): a set update
+                // changes no totals, so this proves the
+                // post-transition check cannot fail.
+                self.bridge.check_invariant()?;
                 // All checks passed; mutate.
                 self.bridge
                     .tracked_sets
@@ -1597,13 +1949,45 @@ impl State {
                 })
             }
         };
-        // Consume the sender's nonce exactly once, on success.
+        // Consume the sender's nonce exactly once, on success
+        // (the checked value computed at entry).
         let sender_acc = self.accounts.get_mut(sender).unwrap();
-        sender_acc.nonce += 1;
+        sender_acc.nonce = new_nonce;
         Ok(Receipt {
             tx_hash: record_hash,
             state_root: self.state_root(),
         })
+    }
+
+    /// Sum of the wrapped balances, checked. `None` on
+    /// overflow (a corrupt ledger — the invariant check would
+    /// reject it). Read-only; used to prove the bridge supply
+    /// invariant on computed totals before mutating (audit fix
+    /// E-06).
+    fn wrapped_sum(&self) -> Option<u128> {
+        self.bridge
+            .wrapped
+            .values()
+            .try_fold(0u128, |acc, b| acc.checked_add(b.0))
+    }
+
+    /// The bridge supply invariant evaluated on computed
+    /// post-transition totals: exactly the four equations
+    /// `BridgeLedger::check_invariant` enforces, so a
+    /// transition can prove the invariant will hold before it
+    /// mutates anything (audit fix E-06).
+    fn bridge_invariant_holds(
+        locked_total: Amount,
+        locked_cumulative: Amount,
+        released_total: Amount,
+        minted_total: Amount,
+        locked_seen: Amount,
+        wrapped_sum: u128,
+    ) -> bool {
+        minted_total.0 <= locked_seen.0
+            && released_total.0 <= locked_cumulative.0
+            && locked_cumulative.checked_sub(released_total) == Some(locked_total)
+            && wrapped_sum == minted_total.0
     }
 
     /// Verify a mint/release certificate against the message it
@@ -1611,21 +1995,26 @@ impl State {
     ///
     /// 1. The message kind matches the operation (Lock for mint,
     ///    Burn for release) and the amount is positive.
-    /// 2. The source header belongs to the message's source chain
+    /// 2. The message names THIS chain as its destination
+    ///    (audit fix E-10): a lock mints only on the chain it
+    ///    was locked for, and a burn releases only on the chain
+    ///    it names — never on a third chain that happens to
+    ///    track the same source set.
+    /// 3. The source header belongs to the message's source chain
     ///    and height.
-    /// 3. The source transaction's hash is the message's
+    /// 4. The source transaction's hash is the message's
     ///    `src_tx_hash`.
-    /// 4. The source transaction is signed under the source chain
+    /// 5. The source transaction is signed under the source chain
     ///    id (so the certificate cannot reuse a signature from
     ///    another chain).
-    /// 5. The source transaction IS the lock/burn the message
+    /// 6. The source transaction IS the lock/burn the message
     ///    describes: same sender, nonce, chains, recipient, and
     ///    amount. A forged message claiming more than the real
     ///    lock fails here — the fields are bound to the signed
     ///    transaction, not just to the message.
-    /// 6. The Merkle proof places the source transaction in the
+    /// 7. The Merkle proof places the source transaction in the
     ///    source header's transaction root.
-    /// 7. Finality (Phase 10, ADR-055, Q-20): the source header
+    /// 8. Finality (Phase 10, ADR-055, Q-20): the source header
     ///    finalized under the source chain's validator set as
     ///    this chain tracks it — the finality proof's precommits
     ///    verify against the tracked set and reach quorum, and
@@ -1655,6 +2044,15 @@ impl State {
         if message.amount.0 == 0 {
             return Err(StateError::BridgeCertificateMismatch(
                 "message amount is zero",
+            ));
+        }
+        // Chain binding (audit fix E-10): this chain must be
+        // the destination the message names. Without it, the
+        // same lock mints on every chain tracking the source,
+        // and a burn releases against any chain's locked pool.
+        if message.dest_chain_id != self.chain_id {
+            return Err(StateError::BridgeCertificateMismatch(
+                "message destination is not this chain",
             ));
         }
         if source_header.chain_id != message.src_chain_id {
@@ -1692,7 +2090,7 @@ impl State {
         if !verify_merkle_proof(&source_header.tx_root, &tx_hash, inclusion) {
             return Err(StateError::BridgeInclusionProofInvalid);
         }
-        // 7. Finality, in-state (ADR-055): the header must have
+        // 8. Finality, in-state (ADR-055): the header must have
         // finalized under the tracked set for its chain, and the
         // tracked set must not be stale for this header.
         let tracked = self.bridge.tracked_sets.get(&message.src_chain_id).ok_or(
@@ -1767,11 +2165,22 @@ impl State {
     /// Apply a signed transfer: verify the Ed25519 signature first
     /// (against `chain_id`), then apply the inner transition. A bad
     /// signature leaves the state unchanged.
+    ///
+    /// The chain id must be this state's own chain (audit fix
+    /// E-10): a transaction signed for another chain never
+    /// applies here, even if the caller verified it under that
+    /// other chain's id.
     pub fn apply_signed_transaction(
         &mut self,
         stx: &SignedTransaction,
         chain_id: u64,
     ) -> Result<Receipt, StateError> {
+        if chain_id != self.chain_id {
+            return Err(StateError::WrongChainId {
+                expected: self.chain_id,
+                got: chain_id,
+            });
+        }
         stx.verify(chain_id).map_err(StateError::InvalidSignature)?;
         self.apply_transaction(&stx.tx)
     }
@@ -1809,7 +2218,14 @@ impl State {
 
         let acc = self.accounts.get_mut(burner).unwrap();
         acc.balance = acc.balance.checked_sub(amount).unwrap();
-        self.burns.add(category, amount).unwrap();
+        // Assign the precomputed total (audit fix E-06): the
+        // ledger addition was already proven above, so no
+        // fallible step remains after the debit.
+        match category {
+            BurnCategory::Mining => self.burns.mining = new_total,
+            BurnCategory::Fee => self.burns.fee = new_total,
+            BurnCategory::Bridge => self.burns.bridge = new_total,
+        }
 
         let record_hash = Hash::of(&{
             let mut v = b"sicash-burn-v1".to_vec();
@@ -1852,31 +2268,47 @@ impl State {
                 needed: amount.0,
             });
         }
-        let acc = self.accounts.get_mut(address).unwrap();
-        acc.balance = acc.balance.checked_sub(amount).unwrap();
+        // Every check and every checked value BEFORE any
+        // mutation (audit fix E-06): the record's key is
+        // verified and the new bonded total computed while the
+        // balance is still untouched, so a rejected bond
+        // neither debits the account nor creates a record.
+        if let Some(rec) = self.validators.get(address) {
+            if rec.pubkey != *pubkey {
+                // Defensive: the derivation check above already
+                // implies this, since two keys cannot derive to
+                // one address without a SHA-256 collision. Kept
+                // so the record can never hold a key that does
+                // not match its address.
+                return Err(StateError::PubkeyAddressMismatch);
+            }
+        }
+        let new_bonded = self
+            .validators
+            .get(address)
+            .map(|r| r.bonded_stake)
+            .unwrap_or(Amount::ZERO)
+            .checked_add(amount)
+            .ok_or(StateError::AmountOverflow)?;
+        let new_balance = acc
+            .balance
+            .checked_sub(amount)
+            .ok_or(StateError::AmountOverflow)?;
 
+        // All checks passed; mutate.
+        self.accounts.get_mut(address).unwrap().balance = new_balance;
         let epoch = self.current_epoch;
         let rec = self
             .validators
             .entry(*address)
             .or_insert_with(|| ValidatorRecord::new(*address, *pubkey, epoch));
-        if rec.pubkey != *pubkey {
-            // Defensive: the derivation check above already implies
-            // this, since two keys cannot derive to one address
-            // without a SHA-256 collision. Kept so the record can
-            // never hold a key that does not match its address.
-            return Err(StateError::PubkeyAddressMismatch);
-        }
-        rec.bonded_stake = rec
-            .bonded_stake
-            .checked_add(amount)
-            .ok_or(StateError::AmountOverflow)?;
+        rec.bonded_stake = new_bonded;
 
         let record_hash = Hash::of(&{
             let mut v = b"sicash-bond-v1".to_vec();
             put_fixed(&mut v, &address.0);
             put_u128(&mut v, amount.0);
-            put_u128(&mut v, rec.bonded_stake.0);
+            put_u128(&mut v, new_bonded.0);
             v
         });
         Ok(Receipt {
@@ -1918,32 +2350,43 @@ impl State {
         if Address::from_pubkey(pubkey) != *miner {
             return Err(StateError::PubkeyAddressMismatch);
         }
-        let epoch = self.current_epoch;
-        let rec = self
-            .validators
-            .entry(*miner)
-            .or_insert_with(|| ValidatorRecord::new(*miner, *pubkey, epoch));
-        if rec.pubkey != *pubkey {
-            return Err(StateError::PubkeyAddressMismatch);
+        // Every check and every checked value BEFORE any
+        // mutation (audit fix E-06): the record's key is
+        // verified and both totals computed while the state is
+        // untouched, so a rejected credit creates no record.
+        if let Some(rec) = self.validators.get(miner) {
+            if rec.pubkey != *pubkey {
+                return Err(StateError::PubkeyAddressMismatch);
+            }
         }
-        let before = rec.bonded_stake.0;
+        let before = self
+            .validators
+            .get(miner)
+            .map(|r| r.bonded_stake.0)
+            .unwrap_or(0);
         // Phase D (W6): a block reward CREATES supply — it is
         // not drawn from any funded pool — so the credited amount
         // is issuance, recorded in the cumulative ledger
         // (`issued_total`). Computed before mutating, so an
         // overflow error leaves the state unchanged (the slash
         // pattern, ADR-060).
+        let new_bonded = Amount(before)
+            .checked_add(reward)
+            .ok_or(StateError::AmountOverflow)?;
         let new_issued_total = self
             .issued_total
             .checked_add(reward)
             .ok_or(StateError::AmountOverflow)?;
-        rec.bonded_stake = rec
-            .bonded_stake
-            .checked_add(reward)
-            .ok_or(StateError::AmountOverflow)?;
+        // All checks passed; mutate.
+        let epoch = self.current_epoch;
+        let rec = self
+            .validators
+            .entry(*miner)
+            .or_insert_with(|| ValidatorRecord::new(*miner, *pubkey, epoch));
+        rec.bonded_stake = new_bonded;
         self.issued_total = new_issued_total;
         Ok(before < crate::payout::MINIMUM_BOND
-            && rec.bonded_stake.0 >= crate::payout::MINIMUM_BOND)
+            && new_bonded.0 >= crate::payout::MINIMUM_BOND)
     }
 
     /// Start unbonding `amount` of a validator's bonded stake. The
@@ -1955,9 +2398,13 @@ impl State {
         if amount.0 == 0 {
             return Err(StateError::InvalidTransaction(ValidationError::ZeroAmount));
         }
+        // Validate against the immutable record and compute
+        // every new value before mutating (audit fixes
+        // E-05/E-06/E-14): the maturity epoch is checked
+        // arithmetic, never a panic on an extreme epoch.
         let rec = self
             .validators
-            .get_mut(address)
+            .get(address)
             .ok_or(StateError::UnknownValidator)?;
         if rec.unbonding_stake.0 > 0 {
             return Err(StateError::UnbondAlreadyPending);
@@ -1968,9 +2415,18 @@ impl State {
                 needed: amount.0,
             });
         }
-        rec.bonded_stake = rec.bonded_stake.checked_sub(amount).unwrap();
+        let new_bonded = rec
+            .bonded_stake
+            .checked_sub(amount)
+            .ok_or(StateError::AmountOverflow)?;
+        let complete_epoch = self
+            .current_epoch
+            .checked_add(UNBONDING_DELAY_EPOCHS)
+            .ok_or(StateError::AmountOverflow)?;
+        // All checks passed; mutate.
+        let rec = self.validators.get_mut(address).unwrap();
+        rec.bonded_stake = new_bonded;
         rec.unbonding_stake = amount;
-        let complete_epoch = self.current_epoch + UNBONDING_DELAY_EPOCHS;
         rec.unbonding_complete_epoch = Some(complete_epoch);
 
         let record_hash = Hash::of(&{
@@ -1989,15 +2445,29 @@ impl State {
     /// Complete a matured unbond: move the locked amount back to the
     /// validator's spendable balance. Requires the current epoch to
     /// have reached the maturity epoch recorded by `unbond`.
+    ///
+    /// Atomic and panic-free (audit fixes E-05/E-06): every
+    /// check and the credited balance are computed before the
+    /// validator record is touched, and a validator with no
+    /// account entry yet (a miner whose rewards auto-bonded)
+    /// gets its account created by the credit instead of
+    /// panicking on a missing entry after its stake was
+    /// already zeroed.
     pub fn complete_unbond(&mut self, address: &Address) -> Result<Receipt, StateError> {
         let rec = self
             .validators
-            .get_mut(address)
+            .get(address)
             .ok_or(StateError::UnknownValidator)?;
         if rec.unbonding_stake.0 == 0 {
             return Err(StateError::NoPendingUnbond);
         }
-        let complete_epoch = rec.unbonding_complete_epoch.unwrap();
+        // A pending unbond always carries its maturity epoch
+        // (`unbond` sets both together); a record without one
+        // is inconsistent state, reported as no pending unbond
+        // rather than unwrapped.
+        let complete_epoch = rec
+            .unbonding_complete_epoch
+            .ok_or(StateError::NoPendingUnbond)?;
         if self.current_epoch < complete_epoch {
             return Err(StateError::UnbondNotMature {
                 complete_epoch,
@@ -2005,14 +2475,15 @@ impl State {
             });
         }
         let amount = rec.unbonding_stake;
-        rec.unbonding_stake = Amount::ZERO;
-        rec.unbonding_complete_epoch = None;
-
-        let acc = self.accounts.get_mut(address).unwrap();
-        acc.balance = acc
-            .balance
+        let new_balance = self
+            .balance(address)
             .checked_add(amount)
             .ok_or(StateError::AmountOverflow)?;
+        // All checks passed; mutate.
+        let rec = self.validators.get_mut(address).unwrap();
+        rec.unbonding_stake = Amount::ZERO;
+        rec.unbonding_complete_epoch = None;
+        self.accounts.entry(*address).or_default().balance = new_balance;
 
         let record_hash = Hash::of(&{
             let mut v = b"sicash-unbond-complete-v1".to_vec();
@@ -2254,19 +2725,23 @@ impl State {
         new_epoch: u64,
         start_height: u64,
     ) -> Result<EpochRecord, StateError> {
-        if new_epoch != self.current_epoch + 1 {
+        let expected = self
+            .current_epoch
+            .checked_add(1)
+            .ok_or(StateError::AmountOverflow)?;
+        if new_epoch != expected {
             return Err(StateError::InvalidEpoch {
-                expected: self.current_epoch + 1,
+                expected,
                 got: new_epoch,
             });
         }
-        self.difficulty_target = adjust_target(
+        // The retargeted difficulty, computed before any
+        // mutation (audit fix E-06).
+        let new_target = adjust_target(
             &self.difficulty_target,
             self.solutions_in_epoch,
             TARGET_SOLUTIONS_PER_EPOCH,
         );
-        self.solutions_in_epoch = 0;
-        self.current_epoch = new_epoch;
         // Phase 12 (ADR-066/076/082): settle the epoch whose
         // dispute window has closed — rewards of epoch e settle
         // at e+3. Computed here, at the advance to e+3, from the
@@ -2289,9 +2764,22 @@ impl State {
         // by the state root, so every node prunes the same
         // buckets at the same advance and keeps the same root
         // (see `prune_epoch_points`).
+        // Settlement runs BEFORE the epoch fields move (audit
+        // fix E-06): `settle_epoch_rewards` is itself atomic
+        // and reads only the settled epoch's buckets and the
+        // transition latch — never `current_epoch` — so on a
+        // settlement error the state is exactly as it was,
+        // epoch included. Everything after the settlement is
+        // infallible.
         if new_epoch >= crate::epoch::SETTLEMENT_DELAY_EPOCHS {
             let settle = new_epoch - crate::epoch::SETTLEMENT_DELAY_EPOCHS;
             self.settle_epoch_rewards(settle)?;
+        }
+        self.difficulty_target = new_target;
+        self.solutions_in_epoch = 0;
+        self.current_epoch = new_epoch;
+        if new_epoch >= crate::epoch::SETTLEMENT_DELAY_EPOCHS {
+            let settle = new_epoch - crate::epoch::SETTLEMENT_DELAY_EPOCHS;
             self.prune_epoch_points(settle);
         }
         Ok(self.snapshot_epoch(start_height))
@@ -2372,26 +2860,40 @@ impl State {
         // ledger counts the sum actually credited, never the
         // scheduled pool: an epoch with no points issues
         // nothing (the early return above).
+        //
+        // Every credited balance and the new issuance total are
+        // computed BEFORE any account is touched (audit fix
+        // E-06): payouts are per-address unique (the buckets
+        // are a BTreeMap), so precomputing against the current
+        // balances is exact, and an overflow anywhere leaves
+        // every balance unchanged.
+        let mut credits: Vec<(Address, Amount)> = Vec::new();
         let mut issued: u128 = 0;
         for (addr, amount) in payouts {
             if amount == 0 {
                 continue;
             }
-            let acc = self.accounts.entry(addr).or_insert_with(Account::default);
-            acc.balance = acc
-                .balance
+            let new_balance = self
+                .balance(&addr)
                 .checked_add(Amount(amount as u128))
                 .ok_or(StateError::AmountOverflow)?;
             issued = issued
                 .checked_add(amount as u128)
                 .ok_or(StateError::AmountOverflow)?;
+            credits.push((addr, new_balance));
         }
-        if issued > 0 {
-            self.issued_total = self
-                .issued_total
+        let new_issued_total = if issued > 0 {
+            self.issued_total
                 .checked_add(Amount(issued))
-                .ok_or(StateError::AmountOverflow)?;
+                .ok_or(StateError::AmountOverflow)?
+        } else {
+            self.issued_total
+        };
+        // All checks passed; mutate.
+        for (addr, new_balance) in credits {
+            self.accounts.entry(addr).or_insert_with(Account::default).balance = new_balance;
         }
+        self.issued_total = new_issued_total;
         Ok(())
     }
 
@@ -2460,14 +2962,18 @@ impl State {
     /// Validate a block and apply it, atomically.
     ///
     /// Checks, in order:
-    /// 1. Header chain id matches the context.
-    /// 2. Header height follows the previous block (or is the
+    /// 1. Header chain id matches the context, and the context
+    ///    chain id matches this state's chain (audit fix E-10).
+    /// 2. Header protocol version equals `PROTOCOL_VERSION`
+    ///    and the transaction count is within `MAX_BLOCK_TXS`
+    ///    (audit fix E-07).
+    /// 3. Header height follows the previous block (or is the
     ///    genesis height 0 with a zero prev-hash).
-    /// 3. Header prev-hash matches the previous block hash.
-    /// 4. Header transaction root matches the recomputed Merkle root.
-    /// 5. Every transaction verifies (signature, nonce, balance) and
+    /// 4. Header prev-hash matches the previous block hash.
+    /// 5. Header transaction root matches the recomputed Merkle root.
+    /// 6. Every transaction verifies (signature, nonce, balance) and
     ///    applies on a scratch copy of the state.
-    /// 6. The scratch state root matches the header's state root.
+    /// 7. The scratch state root matches the header's state root.
     ///
     /// Only then is the scratch state committed. On ANY failure the
     /// state is left exactly as it was — an invalid block never
@@ -2481,6 +2987,40 @@ impl State {
             return Err(BlockError::WrongChainId {
                 expected: ctx.chain_id,
                 got: block.header.chain_id,
+            });
+        }
+        // The block must belong to THIS state's chain (audit
+        // fix E-10): the context names the chain the caller
+        // believes it is extending; a state for another chain
+        // never applies it.
+        if ctx.chain_id != self.chain_id {
+            return Err(BlockError::WrongChainId {
+                expected: self.chain_id,
+                got: ctx.chain_id,
+            });
+        }
+        // Protocol version, exact equality (audit fix E-07):
+        // checked next to the chain-id check, the same rule
+        // consensus applies at proposal validation — enforced
+        // here too so no adoption/sync path can apply a
+        // foreign-version block by calling the state machine
+        // directly.
+        if block.header.protocol_version != PROTOCOL_VERSION {
+            return Err(BlockError::WrongProtocolVersion {
+                expected: PROTOCOL_VERSION,
+                got: block.header.protocol_version,
+            });
+        }
+        // Transaction-count cap (audit fix E-07): rejected
+        // before any transaction is applied (or even hashed
+        // into a root), so an oversized block cannot amplify
+        // validation work. `Block::decode` enforces the same
+        // cap on the wire; this covers programmatically built
+        // blocks.
+        if block.transactions.len() > MAX_BLOCK_TXS {
+            return Err(BlockError::TooManyTransactions {
+                count: block.transactions.len(),
+                max: MAX_BLOCK_TXS,
             });
         }
         match ctx.prev_height {
@@ -2668,6 +3208,10 @@ impl Genesis {
     /// Build the initial state. Accounts start with nonce 0.
     pub fn into_state(self) -> State {
         let mut state = State::default();
+        // The state's chain id comes from this genesis (audit
+        // fix E-10): bridge transitions and signed-transaction
+        // verification decide by it.
+        state.chain_id = self.chain_id;
         // The state's emission parameters come from this genesis,
         // so a test genesis with a short halving interval settles
         // its own pool (Phase 12).
@@ -4956,6 +5500,16 @@ mod tests {
             .unwrap();
         assert_ne!(a.state_root(), b.state_root());
         assert_ne!(a.state_root(), State::default().state_root());
+        // The chain id is NOT encoded (audit fix E-10 keeps it
+        // out of the root so fork snapshots rebuild to the
+        // same root under a new chain id, ADR-095): the same
+        // logical state on another chain encodes identically,
+        // while the field itself comes from genesis.
+        assert_eq!(s.chain_id, DEV_CHAIN_ID);
+        let mut other_chain = s.clone();
+        other_chain.chain_id = DEV_CHAIN_ID + 1;
+        assert_eq!(s.encode(), other_chain.encode());
+        assert_eq!(s.state_root(), other_chain.state_root());
     }
 
     // --- Bridge (Phase 8) -------------------------------------
@@ -5442,7 +5996,10 @@ mod tests {
     }
 
     /// Submit a set-update transaction to the destination chain,
-    /// signed by the relayer.
+    /// signed by the relayer. The set attestation (audit fix
+    /// E-09) is signed by the source chain's current keys —
+    /// the tracked set handing over to `new_set` — as a real
+    /// rotation would produce it.
     fn submit_set_update_on_dst(
         setup: &mut BridgeSetup,
         src_chain_id: u64,
@@ -5450,6 +6007,12 @@ mod tests {
         header: crate::types::BlockHeader,
         finality: crate::bridge::FinalityProof,
     ) -> Result<Receipt, StateError> {
+        let set_attestation = crate::bridge::SetUpdateAttestation::sign(
+            src_chain_id,
+            &header,
+            &new_set,
+            &setup.src_keys,
+        );
         let tx = Transaction {
             sender: setup.relayer,
             nonce: setup.dst.nonce(&setup.relayer),
@@ -5459,6 +6022,7 @@ mod tests {
                 new_set,
                 header,
                 finality,
+                set_attestation,
             }),
         };
         let signed = SignedTransaction::sign(DST_CHAIN, tx, &setup.relayer_key);
@@ -6519,10 +7083,13 @@ mod tests {
     }
 
     #[test]
-    fn mining_burn_charged_from_epoch_four_and_capped_by_balance() {
+    fn mining_burn_charged_from_epoch_four_and_must_be_payable() {
         // Phase 12 (ADR-072/073/066): burn 500 per verified
-        // claim, suspended epochs 0-3, effective from epoch 4,
-        // capped by the claimant's spendable balance.
+        // claim, suspended epochs 0-3, effective from epoch 4.
+        // Audit fix E-04: the burn must be payable IN FULL —
+        // a claimant below 500 cannot verify at all (the old
+        // cap-by-balance rule let a zero-balance claimant earn
+        // points for free).
         let (mut s, creator, solver, verifier) = vcr_state();
         let solver_addr = addr_of(&solver);
         // Epoch 0: no burn (suspended).
@@ -6543,8 +7110,11 @@ mod tests {
         verify_one_known_answer(&mut s, &creator, &solver, &verifier, b"burn-4");
         assert_eq!(s.balance(&solver_addr), Amount(1_000 + 7_184 - 500));
         assert_eq!(s.burns.mining, Amount(500));
-        // Cap: a claimant holding less than 500 is charged only
-        // what they hold.
+        // A claimant holding less than 500 cannot verify: the
+        // burn is the cost of the solution, never capped down
+        // to the balance (audit fix E-04). The claim stays
+        // Submitted, no point is awarded, nothing is burned,
+        // and the verifier's nonce is not consumed.
         let poor = key(0x44);
         let poor_addr = addr_of(&poor);
         s.accounts.insert(
@@ -6554,8 +7124,73 @@ mod tests {
                 nonce: 0,
             },
         );
-        verify_one_known_answer(&mut s, &creator, &poor, &verifier, b"burn-4-poor");
+        let creator_addr = addr_of(&creator);
+        let verifier_addr = addr_of(&verifier);
+        let spec = known_answer_task(b"burn-4-poor");
+        let task_id = TaskRecord::derive_id(&creator_addr, s.nonce(&creator_addr), &spec);
+        s.apply_signed_transaction(
+            &vcr_tx(
+                creator_addr,
+                s.nonce(&creator_addr),
+                VcrOp::TaskCreate { spec },
+                &creator,
+            ),
+            DEV_CHAIN_ID,
+        )
+        .unwrap();
+        let claim_id = ClaimRecord::derive_id(&task_id, &poor_addr, b"burn-4-poor");
+        s.apply_signed_transaction(
+            &vcr_tx(
+                poor_addr,
+                s.nonce(&poor_addr),
+                VcrOp::ClaimSubmit {
+                    task_id,
+                    evidence: b"burn-4-poor".to_vec(),
+                },
+                &poor,
+            ),
+            DEV_CHAIN_ID,
+        )
+        .unwrap();
+        let root_before = s.state_root();
+        let verifier_nonce = s.nonce(&verifier_addr);
+        assert_eq!(
+            s.apply_signed_transaction(
+                &vcr_tx(
+                    verifier_addr,
+                    verifier_nonce,
+                    VcrOp::ClaimVerify { claim_id },
+                    &verifier,
+                ),
+                DEV_CHAIN_ID,
+            ),
+            Err(StateError::ClaimantCannotPayBurn {
+                balance: 300,
+                needed: 500,
+            })
+        );
+        assert_eq!(s.state_root(), root_before);
+        assert_eq!(s.nonce(&verifier_addr), verifier_nonce);
+        assert_eq!(s.points(&poor_addr), 0);
+        assert_eq!(s.balance(&poor_addr), Amount(300));
+        assert_eq!(s.burns.mining, Amount(500));
+        assert_eq!(s.claims[&claim_id].status, ClaimStatus::Submitted);
+        // Fund the claimant to exactly the burn: the same
+        // claim now verifies, charges the full 500, and earns
+        // its point.
+        s.accounts.get_mut(&poor_addr).unwrap().balance = Amount(500);
+        s.apply_signed_transaction(
+            &vcr_tx(
+                verifier_addr,
+                s.nonce(&verifier_addr),
+                VcrOp::ClaimVerify { claim_id },
+                &verifier,
+            ),
+            DEV_CHAIN_ID,
+        )
+        .unwrap();
         assert_eq!(s.balance(&poor_addr), Amount(0));
-        assert_eq!(s.burns.mining, Amount(500 + 300));
+        assert_eq!(s.burns.mining, Amount(500 + 500));
+        assert_eq!(s.points(&poor_addr), 1);
     }
 }

@@ -141,6 +141,12 @@ impl GenesisParams {
     /// pays 0 (total converges to 20,996,990, under the
     /// 21,000,000 cap).
     pub fn scheduled_pool_for_epoch(&self, epoch: u64) -> u64 {
+        // Defensive: `validate` rejects a zero interval at
+        // parse time, but the fields are public — never
+        // divide by zero on a hand-built value.
+        if self.halving_interval_epochs == 0 {
+            return 0;
+        }
         let era = epoch / self.halving_interval_epochs;
         if era >= 64 {
             0
@@ -213,6 +219,32 @@ impl GenesisParams {
         Ok(())
     }
 
+    /// Validate the parameters (audit R10): every parameter
+    /// must be non-zero. Zero is invalid for each of them —
+    /// an epoch length or halving interval of 0 divides by
+    /// zero in the epoch/emission math, a validator cap of
+    /// 0 empties the post-transition set, a zero pool or
+    /// burn removes the reward/anti-spam mechanism the
+    /// parameter exists for, zero transition thresholds
+    /// fire the transition at genesis, and zero windows
+    /// make evidence inadmissible / unbonding instant. A
+    /// genesis file must fail loudly on any of these rather
+    /// than start a chain whose parameters say one thing
+    /// and run another.
+    pub fn validate(&self) -> Result<(), GenesisError> {
+        for (name, value) in self.as_pairs() {
+            if value == 0 {
+                return Err(GenesisError::Parse {
+                    line: 0,
+                    reason: format!(
+                        "genesis parameter '{name}' must be non-zero (zero is invalid for this parameter)"
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Parse the `param` lines of genesis file text. Missing
     /// lines default to the decided values. A duplicate line
     /// for one parameter is an error (two values for one
@@ -249,10 +281,32 @@ impl GenesisParams {
                 line,
                 reason: format!("'{value}' is not a non-negative integer"),
             })?;
+            reject_extra_tokens(&mut parts, line, "param")?;
             params.set(name, value, line)?;
         }
+        params.validate()?;
         Ok(params)
     }
+}
+
+/// Reject tokens after a line's expected fields (audit
+/// R10): silently ignoring them lets a genesis file say
+/// one thing and mean another. A trailing `#` comment is
+/// still allowed (it starts a comment, it is not data).
+fn reject_extra_tokens(
+    parts: &mut std::str::SplitWhitespace<'_>,
+    line: usize,
+    keyword: &str,
+) -> Result<(), GenesisError> {
+    if let Some(extra) = parts.next() {
+        if !extra.starts_with('#') {
+            return Err(GenesisError::Parse {
+                line,
+                reason: format!("unexpected extra token '{extra}' after {keyword} fields"),
+            });
+        }
+    }
+    Ok(())
 }
 
 impl Default for GenesisParams {
@@ -467,6 +521,14 @@ impl TestnetGenesis {
             let keyword = parts.next().unwrap_or("");
             match keyword {
                 "chain_id" => {
+                    // Audit R10: a second chain_id line used
+                    // to win silently. One chain, one id.
+                    if chain_id.is_some() {
+                        return Err(GenesisError::Parse {
+                            line,
+                            reason: "duplicate chain_id line".to_string(),
+                        });
+                    }
                     // `chain_id = <n>` or `chain_id <n>`.
                     let rest = parts.collect::<Vec<_>>().join(" ");
                     let value = rest
@@ -492,10 +554,22 @@ impl TestnetGenesis {
                         line,
                         reason: "fund needs <address-hex> <amount>".to_string(),
                     })?;
-                    funds.push((
-                        Address(parse_hex32(addr, line)?),
-                        parse_amount(amount, line)?,
-                    ));
+                    reject_extra_tokens(&mut parts, line, "fund")?;
+                    let addr = Address(parse_hex32(addr, line)?);
+                    // Audit R10: a duplicate fund for one
+                    // address used to overwrite silently in
+                    // `into_state` (insert into the balance
+                    // map) — neither summed nor rejected.
+                    if funds.iter().any(|(a, _)| *a == addr) {
+                        return Err(GenesisError::Parse {
+                            line,
+                            reason: format!(
+                                "duplicate fund line for address {}",
+                                sicash_core::to_hex(&addr.0)
+                            ),
+                        });
+                    }
+                    funds.push((addr, parse_amount(amount, line)?));
                 }
                 "validator" => {
                     let pk = parts.next().ok_or_else(|| GenesisError::Parse {
@@ -506,7 +580,21 @@ impl TestnetGenesis {
                         line,
                         reason: "validator needs <pubkey-hex> <stake>".to_string(),
                     })?;
-                    validators.push((parse_hex32(pk, line)?, parse_amount(stake, line)?));
+                    reject_extra_tokens(&mut parts, line, "validator")?;
+                    let pk = parse_hex32(pk, line)?;
+                    // Audit R10: a duplicate validator line
+                    // for one pubkey is ambiguous (two bonds
+                    // for one validator) — reject it.
+                    if validators.iter().any(|(k, _)| *k == pk) {
+                        return Err(GenesisError::Parse {
+                            line,
+                            reason: format!(
+                                "duplicate validator line for pubkey {}",
+                                sicash_core::to_hex(&pk)
+                            ),
+                        });
+                    }
+                    validators.push((pk, parse_amount(stake, line)?));
                 }
                 "snapshot" => {
                     // ADR-095 (fork genesis): the full exported
@@ -522,6 +610,7 @@ impl TestnetGenesis {
                         line,
                         reason: "snapshot needs <state-hex>".to_string(),
                     })?;
+                    reject_extra_tokens(&mut parts, line, "snapshot")?;
                     let bytes = from_hex(hex).map_err(|e| GenesisError::Parse {
                         line,
                         reason: format!("snapshot is not hex: {e}"),
@@ -604,7 +693,7 @@ impl TestnetGenesis {
     /// happen for a parsed file.
     pub fn into_state(&self) -> Result<sicash_core::State, sicash_core::StateError> {
         if let Some(bytes) = &self.snapshot {
-            let state = crate::fork::decode_state(bytes).map_err(|_| {
+            let mut state = crate::fork::decode_state(bytes).map_err(|_| {
                 sicash_core::StateError::InvalidTransaction(
                     sicash_core::ValidationError::InvalidTaskSpec(
                         "fork snapshot does not decode",
@@ -646,6 +735,14 @@ impl TestnetGenesis {
                     "fork snapshot transition height threshold disagrees with the genesis param lines",
                 ));
             }
+            // The restored state belongs to THIS (fork) chain
+            // (audit fix E-10): the snapshot bytes carry no
+            // chain id (the encoding excludes it so the root
+            // survives the fork boundary), so the state's chain
+            // id is set from this genesis file. Without it the
+            // state machine would refuse this chain's own
+            // blocks and bridge transitions.
+            state.chain_id = self.chain_id;
             return Ok(state);
         }
         let mut genesis = Genesis::empty(self.chain_id);
@@ -808,6 +905,66 @@ mod tests {
             "chain_id = 42\nparam burn-per-solution 1\nparam burn-per-solution 2\n"
         )
         .is_err());
+    }
+
+    #[test]
+    fn parse_rejects_zero_params_duplicates_and_extra_tokens() {
+        // Audit R10: zero parameters, duplicate
+        // chain_id/fund/validator lines, and stray tokens
+        // all fail loudly instead of silently winning or
+        // being ignored.
+        for param in [
+            "epoch-length-blocks",
+            "initial-pool-per-epoch",
+            "halving-interval-epochs",
+            "minimum-bond",
+            "transition-stake-threshold",
+            "transition-height",
+            "validator-cap",
+            "burn-per-solution",
+            "dispute-window-epochs",
+            "evidence-window-epochs",
+            "unbonding-delay-epochs",
+        ] {
+            let text = format!("chain_id = 42\nparam {param} 0\n");
+            assert!(
+                TestnetGenesis::parse(&text).is_err(),
+                "param {param} 0 must be rejected"
+            );
+        }
+        assert!(TestnetGenesis::parse("chain_id = 42\nchain_id = 43\n").is_err());
+        let pk = [0x11u8; 32];
+        let addr = Address::from_pubkey(&pk);
+        let dup_fund = format!(
+            "chain_id = 42\nfund {} 10\nfund {} 20\n",
+            to_hex(&addr.0),
+            to_hex(&addr.0)
+        );
+        assert!(TestnetGenesis::parse(&dup_fund).is_err());
+        let dup_val = format!(
+            "chain_id = 42\nfund {} 1000\nvalidator {} 100\nvalidator {} 200\n",
+            to_hex(&addr.0),
+            to_hex(&pk),
+            to_hex(&pk)
+        );
+        assert!(TestnetGenesis::parse(&dup_val).is_err());
+        let extra = format!(
+            "chain_id = 42\nfund {} 10 trailing\n",
+            to_hex(&addr.0)
+        );
+        assert!(TestnetGenesis::parse(&extra).is_err());
+        // A trailing comment is still fine.
+        let commented = format!(
+            "chain_id = 42\nfund {} 10 # operator note\n",
+            to_hex(&addr.0)
+        );
+        assert!(TestnetGenesis::parse(&commented).is_ok());
+        // The halving math never divides by zero even on a
+        // hand-built zero interval.
+        let mut p = GenesisParams::decided();
+        p.halving_interval_epochs = 0;
+        assert_eq!(p.scheduled_pool_for_epoch(10), 0);
+        assert!(p.validate().is_err());
     }
 
     #[test]

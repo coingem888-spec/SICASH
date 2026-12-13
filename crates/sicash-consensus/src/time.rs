@@ -14,14 +14,18 @@
 //! tolerating one honest proposer with a slightly slow clock, which
 //! a "timestamp > parent timestamp" rule would not.
 //!
-//! **Layer 2 — local prevote policy (NOT a consensus rule).** A
-//! validator refuses to prevote a proposal whose timestamp is more
-//! than [`MAX_FUTURE_DRIFT_SECS`] ahead of its own local clock.
-//! This lives in the engine's prevote decision only — never in
-//! block validation. A block with a far-future timestamp can still
-//! finalize if two-thirds prevote it, and a node that receives the
-//! finalized block still validates it: finality does not depend on
-//! any one node's clock.
+//! **Layer 2 — local future-drift policy (NOT a consensus
+//! rule).** A node refuses a *live proposal* whose timestamp is
+//! more than [`MAX_FUTURE_DRIFT_SECS`] ahead of its own local
+//! clock: the engine rejects it at proposal admission (C9), so
+//! it is never accepted, prevoted, or recorded as a tie-break
+//! candidate, and the prevote decision applies the same bound
+//! to a retained fallback block. This is admission policy, not
+//! block validity: a block with a far-future timestamp can
+//! still finalize if two-thirds prevote it (e.g. their clocks
+//! agree it is not far-future), and a node that receives the
+//! finalized block still validates and adopts it — finality
+//! does not depend on any one node's clock.
 //!
 //! The timestamp is used for nothing else in Phase 2: not for
 //! epoch advancement, unbonding, slashing windows, or proposer
@@ -112,9 +116,9 @@ pub fn validate_timestamp(
 
 /// Layer 2 policy: true when `candidate` is more than
 /// [`MAX_FUTURE_DRIFT_SECS`] ahead of the node's local clock
-/// `now`. The engine refuses to prevote such a proposal; the
-/// proposal itself remains *valid* (a finalized far-future block
-/// still validates).
+/// `now`. The engine refuses such a block at live proposal
+/// admission and never prevotes it (C9); a *finalized*
+/// far-future block still validates on the adopt/sync path.
 pub fn is_too_far_in_future(candidate: u64, now: u64) -> bool {
     candidate > now.saturating_add(MAX_FUTURE_DRIFT_SECS)
 }

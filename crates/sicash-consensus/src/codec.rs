@@ -30,6 +30,37 @@ use crate::{DoubleSignEvidence, Proposal};
 /// against absurd counts; real values are far smaller).
 const MAX_ITEMS: usize = 1_000_000;
 
+/// Maximum items pre-allocated for a decoded `Vec` (C10): the
+/// declared count is attacker-controlled, so `with_capacity`
+/// must never trust it directly — a truncated message declaring
+/// 1,000,000 evidence items would otherwise allocate hundreds
+/// of megabytes before the decoder discovers the bytes are
+/// missing. Pre-allocation is capped by the bytes actually
+/// remaining (each item consumes at least its minimum encoded
+/// size) and by this constant; larger legitimate vectors grow
+/// amortized during decode.
+const MAX_PREALLOC_ITEMS: usize = 1_024;
+
+/// Minimum encoded size of one length-prefixed `SignedVote`:
+/// the 4-byte length prefix plus a nil vote (32 + 8 + 4 + 1 + 1)
+/// plus signature (64) plus public key (32).
+const MIN_PRECOMMIT_BYTES: usize = 4 + 46 + 64 + 32;
+
+/// Minimum encoded size of one length-prefixed
+/// `DoubleSignEvidence`: the 4-byte length prefix plus two
+/// length-prefixed minimum `SignedVote`s.
+const MIN_EVIDENCE_BYTES: usize = 4 + 2 * MIN_PRECOMMIT_BYTES;
+
+/// Bounded pre-allocation for a declared item count (C10):
+/// never more than the count, never more than the remaining
+/// bytes could possibly hold, never more than
+/// [`MAX_PREALLOC_ITEMS`].
+fn bounded_capacity(count: usize, remaining: usize, min_item_bytes: usize) -> usize {
+    count
+        .min(remaining / min_item_bytes.max(1))
+        .min(MAX_PREALLOC_ITEMS)
+}
+
 impl DoubleSignEvidence {
     /// Canonical encoding.
     pub fn encode(&self) -> Vec<u8> {
@@ -86,7 +117,11 @@ impl Proposal {
                 "proposal evidence count exceeds limit",
             ));
         }
-        let mut evidence = Vec::with_capacity(evidence_count);
+        let mut evidence = Vec::with_capacity(bounded_capacity(
+            evidence_count,
+            r.remaining(),
+            MIN_EVIDENCE_BYTES,
+        ));
         for _ in 0..evidence_count {
             evidence.push(DoubleSignEvidence::decode(&r.bytes(usize::MAX)?)?);
         }
@@ -134,7 +169,11 @@ impl FinalizedBlock {
                 "finalized precommit count exceeds limit",
             ));
         }
-        let mut precommits = Vec::with_capacity(precommit_count);
+        let mut precommits = Vec::with_capacity(bounded_capacity(
+            precommit_count,
+            r.remaining(),
+            MIN_PRECOMMIT_BYTES,
+        ));
         for _ in 0..precommit_count {
             precommits.push(SignedVote::decode(&r.bytes(usize::MAX)?)?);
         }
@@ -144,7 +183,11 @@ impl FinalizedBlock {
                 "finalized evidence count exceeds limit",
             ));
         }
-        let mut evidence = Vec::with_capacity(evidence_count);
+        let mut evidence = Vec::with_capacity(bounded_capacity(
+            evidence_count,
+            r.remaining(),
+            MIN_EVIDENCE_BYTES,
+        ));
         for _ in 0..evidence_count {
             evidence.push(DoubleSignEvidence::decode(&r.bytes(usize::MAX)?)?);
         }
@@ -312,6 +355,47 @@ mod tests {
             FinalizedBlock::decode(&bad),
             Err(DecodeError::TrailingBytes)
         );
+    }
+
+    #[test]
+    fn bounded_capacity_caps_preallocation() {
+        // C10: a declared count of 1,000,000 with no bytes
+        // remaining pre-allocates nothing; with plenty of bytes
+        // it pre-allocates at most MAX_PREALLOC_ITEMS; a small
+        // honest count is honored.
+        assert_eq!(bounded_capacity(1_000_000, 0, MIN_EVIDENCE_BYTES), 0);
+        assert_eq!(
+            bounded_capacity(1_000_000, usize::MAX / 2, MIN_EVIDENCE_BYTES),
+            MAX_PREALLOC_ITEMS
+        );
+        assert_eq!(bounded_capacity(3, 10_000, MIN_EVIDENCE_BYTES), 3);
+        // Remaining bytes bound: 10 items' worth of bytes caps
+        // the pre-allocation at 10 even for a huge count.
+        assert_eq!(
+            bounded_capacity(1_000_000, 10 * MIN_PRECOMMIT_BYTES, MIN_PRECOMMIT_BYTES),
+            10
+        );
+    }
+
+    #[test]
+    fn proposal_decode_huge_count_truncated_payload_errors() {
+        // C10: bytes declaring 1,000,000 evidence items with a
+        // truncated payload decode to an error (and, per
+        // `bounded_capacity`, without a huge pre-allocation).
+        let (state, _) = state_with_two_validators();
+        let prop = Proposal {
+            height: 0,
+            round: 0,
+            proposer: addr_of(0x11),
+            block: empty_block(0, addr_of(0x11), &state),
+            evidence: vec![],
+        };
+        let mut bytes = prop.encode();
+        // The evidence count is the last 4 bytes (count 0);
+        // rewrite it to 1,000,000 with no payload following.
+        let n = bytes.len();
+        bytes[n - 4..].copy_from_slice(&1_000_000u32.to_be_bytes());
+        assert!(Proposal::decode(&bytes).is_err());
     }
 
     #[test]

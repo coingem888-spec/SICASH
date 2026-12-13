@@ -289,9 +289,23 @@ impl AgentConfig {
         }
         let _ = payout_seen;
 
+        // Audit R7: the agent key path is joined onto the
+        // datadir, so an absolute path or `../` would read a
+        // key outside it. Require a plain file name, like
+        // the node config's key_file.
+        let key_file = key_file.ok_or(AgentConfigError::MissingKey("key_file"))?;
+        if !crate::config::is_plain_file_name(&key_file) {
+            return Err(AgentConfigError::InvalidValue {
+                key: "key_file".to_string(),
+                reason: format!(
+                    "key_file '{key_file}' must be a plain file name inside the data directory (no path separators, no '..')"
+                ),
+            });
+        }
+
         Ok(Self {
             id: id.ok_or(AgentConfigError::MissingKey("id"))?,
-            key_file: key_file.ok_or(AgentConfigError::MissingKey("key_file"))?,
+            key_file,
             signer: signer.ok_or(AgentConfigError::MissingKey("signer"))?,
             payout_address,
             permissions: permissions.ok_or(AgentConfigError::MissingKey("permissions"))?,

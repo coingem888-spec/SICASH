@@ -21,9 +21,9 @@ use sicash_consensus::{
     quorum_threshold, FinalizedBlock, SignedVote, ValidatorSet, Vote, VoteType,
 };
 use sicash_core::{
-    bridge::{TrackedValidator, TrackedValidatorSet},
-    Address, Amount, Block, BlockContext, BlockError, Genesis, Hash, SignedTransaction, State,
-    StateError,
+    bridge::{SetUpdateAttestation, TrackedValidator, TrackedValidatorSet},
+    Address, Amount, Block, BlockContext, BlockError, BlockHeader, Genesis, Hash,
+    SignedTransaction, State, StateError,
 };
 
 use crate::pair::BridgeError;
@@ -59,6 +59,14 @@ pub struct SimChain {
     pub prev_hash: Hash,
     /// Finalized blocks, in height order (genesis first).
     pub finalized: Vec<FinalizedBlock>,
+    /// The set-update attestation for the most recent rotation
+    /// (audit fix E-09): the OLD validator set's quorum
+    /// signature over the new set's hash bound to the rotation
+    /// header, produced inside `rotate_validators` while the
+    /// old keys are still at hand. `None` until the first
+    /// rotation. The pair delivers it with the set update; a
+    /// destination rejects a rotation update without it.
+    pub last_set_attestation: Option<SetUpdateAttestation>,
 }
 
 impl SimChain {
@@ -101,6 +109,7 @@ impl SimChain {
             height: 0,
             prev_hash: Hash::zero(),
             finalized: Vec::new(),
+            last_set_attestation: None,
         };
         // Empty finalized genesis block at height 0, so every
         // later block has a parent.
@@ -230,6 +239,13 @@ impl SimChain {
             None => self.build_block(vec![])?,
         };
         let finalized = self.finalize_block(block)?;
+        // Audit fix E-09: the OLD set attests the handover.
+        // Capture its keys before the refresh below replaces
+        // them, then sign the attestation over the new set
+        // (as of the rotation height) bound to the rotation
+        // header — the signature a destination's state machine
+        // now requires before it installs the new set.
+        let old_keys: Vec<SigningKey> = self.validator_keys.values().cloned().collect();
         self.validators = ValidatorSet::from_state(&self.state);
         self.validator_keys = new_validators
             .iter()
@@ -240,7 +256,29 @@ impl SimChain {
                 )
             })
             .collect();
+        let new_set = self.tracked_set();
+        self.last_set_attestation = Some(SetUpdateAttestation::sign(
+            self.chain_id,
+            &finalized.block.header,
+            &new_set,
+            &old_keys,
+        ));
         Ok(finalized)
+    }
+
+    /// Sign a set-update attestation with the CURRENT validator
+    /// keys (audit fix E-09): for refresh updates, where the
+    /// set is unchanged and only its `as_of_height` advances,
+    /// the current set attests its own set hash for the newer
+    /// header. Rotation updates use `last_set_attestation`
+    /// instead — the OLD set signs those.
+    pub fn sign_set_attestation(
+        &self,
+        header: &BlockHeader,
+        new_set: &TrackedValidatorSet,
+    ) -> SetUpdateAttestation {
+        let keys: Vec<SigningKey> = self.validator_keys.values().cloned().collect();
+        SetUpdateAttestation::sign(self.chain_id, header, new_set, &keys)
     }
 
     /// Build a block at the next height carrying `txs`, with the

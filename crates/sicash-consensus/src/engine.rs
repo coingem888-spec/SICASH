@@ -187,6 +187,18 @@ pub enum ProposalError {
     /// non-max target) at a PoS height (Phase 13, contract §5):
     /// a mode mismatch between the block and the chain.
     ModeMismatch(&'static str),
+    /// The block timestamp is more than
+    /// [`MAX_FUTURE_DRIFT_SECS`](crate::time::MAX_FUTURE_DRIFT_SECS)
+    /// ahead of this node's local clock (C9): a live proposal is
+    /// refused at admission so a far-future block can never be
+    /// accepted, prevoted, or recorded as a tie-break candidate.
+    /// Finalized blocks are exempt (see `adopt_finalized`):
+    /// finality does not depend on any one node's clock.
+    TooFarInFuture { timestamp: u64, now: u64 },
+    /// The finality proof handed to `adopt_finalized` does not
+    /// verify for the block (C4): adoption verifies the proof
+    /// itself instead of trusting the caller to have done so.
+    BadFinalityProof(FinalityProofError),
 }
 
 impl std::fmt::Display for ProposalError {
@@ -226,6 +238,13 @@ impl std::fmt::Display for ProposalError {
             ),
             ProposalError::BadPow(reason) => write!(f, "invalid PoW solution: {reason}"),
             ProposalError::ModeMismatch(reason) => write!(f, "mode mismatch: {reason}"),
+            ProposalError::TooFarInFuture { timestamp, now } => write!(
+                f,
+                "block timestamp {timestamp} is too far ahead of the local clock {now}"
+            ),
+            ProposalError::BadFinalityProof(e) => {
+                write!(f, "finality proof does not verify: {e}")
+            }
         }
     }
 }
@@ -405,6 +424,10 @@ pub enum FinalityProofError {
     BadSignature(VoteSignatureError),
     /// A precommit comes from an address outside the set.
     UnknownVoter,
+    /// A precommit is for a height other than the block's
+    /// height (C4): the proof must bind the votes to the block
+    /// they finalize.
+    WrongHeight { expected: u64, got: u64 },
     /// The precommits are not all for the same height and round.
     MixedHeightOrRound,
     /// A precommit is not a precommit (or not for this block).
@@ -419,6 +442,9 @@ impl std::fmt::Display for FinalityProofError {
             FinalityProofError::BadSignature(e) => write!(f, "bad precommit signature: {e}"),
             FinalityProofError::UnknownVoter => {
                 write!(f, "a precommit comes from outside the validator set")
+            }
+            FinalityProofError::WrongHeight { expected, got } => {
+                write!(f, "a precommit is for height {got}, not the block height {expected}")
             }
             FinalityProofError::MixedHeightOrRound => {
                 write!(f, "precommits are not all for the same height and round")
@@ -453,7 +479,10 @@ pub fn verify_finality_proof(
             need: quorum_threshold(validators.total_power()),
         });
     }
-    let height = precommits[0].vote.height;
+    // The proof binds the votes to THIS block's height (C4):
+    // a quorum signed at any other height — even one naming
+    // this block's hash — is not a proof for this block.
+    let height = block.header.height;
     let round = precommits[0].vote.round;
     let mut power: u128 = 0;
     let mut seen = BTreeSet::new();
@@ -463,15 +492,22 @@ pub fn verify_finality_proof(
         if !validators.contains(&sv.vote.voter) {
             return Err(FinalityProofError::UnknownVoter);
         }
-        if sv.vote.height != height || sv.vote.round != round {
+        if sv.vote.height != height {
+            return Err(FinalityProofError::WrongHeight {
+                expected: height,
+                got: sv.vote.height,
+            });
+        }
+        if sv.vote.round != round {
             return Err(FinalityProofError::MixedHeightOrRound);
         }
         if sv.vote.vote_type != VoteType::Precommit || sv.vote.block_hash != Some(block.hash()) {
             return Err(FinalityProofError::WrongVote);
         }
         // One vote per voter: duplicates do not add power.
+        // Saturating (C8), matching `total_power`.
         if seen.insert(sv.vote.voter) {
-            power += validators.power_of(&sv.vote.voter);
+            power = power.saturating_add(validators.power_of(&sv.vote.voter));
         }
     }
     let need = quorum_threshold(validators.total_power());
@@ -988,7 +1024,9 @@ impl Engine {
                     continue;
                 }
                 let power = self.validators.power_of(voter);
-                *tally.entry(sv.vote.block_hash).or_insert(0) += power;
+                // Saturating (C8), matching `total_power`.
+                let entry = tally.entry(sv.vote.block_hash).or_insert(0);
+                *entry = entry.saturating_add(power);
             }
         }
         tally
@@ -1232,6 +1270,26 @@ impl Engine {
                 }
             }
         }
+        // C9: live proposal admission enforces the Layer 2
+        // future bound. A block stamped more than
+        // MAX_FUTURE_DRIFT_SECS ahead of the local clock is
+        // refused here — in `on_proposal` and in
+        // `check_proposal_valid` alike (both pass
+        // `check_pow = true`) — so it can never be accepted,
+        // prevoted, or recorded as a tie-break candidate. This
+        // closes the freeze-on-an-unprevotable-winner stall:
+        // previously such a block was a trusted candidate that
+        // every honest node prevoted nil, so its freeze could
+        // never form a polka. The adopt/sync path
+        // (`check_pow = false`) is exempt: a block that already
+        // finalized elsewhere validates regardless of this
+        // node's clock — finality never depends on one clock.
+        if check_pow && is_too_far_in_future(proposal.block.header.timestamp, self.now) {
+            return Err(ProposalError::TooFarInFuture {
+                timestamp: proposal.block.header.timestamp,
+                now: self.now,
+            });
+        }
         // Layer 1 timestamp rule (ADR-010): strictly greater than
         // the median-time-past of the last 11 finalized blocks.
         let ancestors: Vec<u64> = self.recent_timestamps.iter().copied().collect();
@@ -1273,6 +1331,18 @@ impl Engine {
             });
         }
         if proposal.round < self.round {
+            return ProposalOutcome::Rejected(ProposalError::WrongRound {
+                expected: self.round,
+                got: proposal.round,
+            });
+        }
+        // C2: cap the proposal round jump exactly like the vote
+        // path (`buffer_future_vote`): a proposal more than
+        // MAX_ROUND_JUMP rounds ahead is rejected, never jumped
+        // to. Without the cap one designated proposer (PoS) or
+        // miner (PoW) could drag every honest engine to round
+        // u32::MAX, where the round can never advance again.
+        if proposal.round > self.round.saturating_add(MAX_ROUND_JUMP) {
             return ProposalOutcome::Rejected(ProposalError::WrongRound {
                 expected: self.round,
                 got: proposal.round,
@@ -1375,6 +1445,15 @@ impl Engine {
                 got: proposal.round,
             });
         }
+        // C2: the same MAX_ROUND_JUMP cap `on_proposal` enforces
+        // — a far-future-round proposal is not a trusted
+        // candidate either.
+        if proposal.round > self.round.saturating_add(MAX_ROUND_JUMP) {
+            return Err(ProposalError::WrongRound {
+                expected: self.round,
+                got: proposal.round,
+            });
+        }
         let mode = Self::mode_for_height(state, proposal.height);
         if mode.is_pos()
             && self.proposer_for(proposal.round) != Some(proposal.proposer)
@@ -1398,6 +1477,10 @@ impl Engine {
     /// behind are dropped — the engine never revisits them.
     fn jump_to_round(&mut self, round: u32) {
         debug_assert!(round > self.round);
+        debug_assert!(
+            round <= self.round.saturating_add(MAX_ROUND_JUMP),
+            "every jump path enforces the MAX_ROUND_JUMP cap (C2)"
+        );
         self.round = round;
         self.proposal = None;
         self.prevoted_round = None;
@@ -1412,6 +1495,13 @@ impl Engine {
     /// returned vote; the vote is recorded in the tally immediately.
     pub fn take_prevote(&mut self) -> Option<Vote> {
         if self.finalized.is_some() || self.prevoted_round == Some(self.round) {
+            return None;
+        }
+        // C6: an own prevote already in the tally (received via
+        // gossip after a restart) means this node already signed
+        // one for this round — never cast a second.
+        if self.own_vote_held(VoteType::Prevote) {
+            self.mark_own_voted(VoteType::Prevote);
             return None;
         }
         let choice = self.prevote_choice()?;
@@ -1492,6 +1582,11 @@ impl Engine {
         if self.finalized.is_some() || self.prevoted_round == Some(self.round) {
             return None;
         }
+        // C6: same recast guard as `take_prevote`.
+        if self.own_vote_held(VoteType::Prevote) {
+            self.mark_own_voted(VoteType::Prevote);
+            return None;
+        }
         let choice = match &self.locked {
             Some(locked) => Some(locked.block_hash),
             None => None,
@@ -1511,6 +1606,49 @@ impl Engine {
         Some(vote)
     }
 
+    /// True when the tally already holds this node's own vote
+    /// for the current round and `vote_type` — cast by this
+    /// engine, or received back over gossip after a restart
+    /// (C6). Either way the node has already signed a vote for
+    /// this (round, type) and must never cast a second one.
+    fn own_vote_held(&self, vote_type: VoteType) -> bool {
+        let table = match vote_type {
+            VoteType::Prevote => self.prevotes.get(&self.round),
+            VoteType::Precommit => self.precommits.get(&self.round),
+        };
+        table.map_or(false, |votes| votes.contains_key(&self.my_address))
+    }
+
+    /// Mark this node's own vote for the current round as cast
+    /// (C6): the in-memory half of the never-double-sign guard.
+    /// Called when an own vote is observed in the tally by any
+    /// path, so `take_prevote` / `take_precommit` (and their
+    /// timeout forms) refuse to recast even when the RAM flags
+    /// were lost to a restart and the vote arrived via gossip.
+    fn mark_own_voted(&mut self, vote_type: VoteType) {
+        match vote_type {
+            VoteType::Prevote => self.prevoted_round = Some(self.round),
+            VoteType::Precommit => self.precommitted_round = Some(self.round),
+        }
+    }
+
+    /// Restore the lock implied by an own precommit for `hash`
+    /// observed in the tally (C6): the same lock `take_precommit`
+    /// sets when casting, retaining the block when the proposal
+    /// for it is held (Part F fix).
+    fn restore_own_lock(&mut self, hash: Hash) {
+        let block = self
+            .proposal
+            .as_ref()
+            .filter(|p| p.block.hash() == hash)
+            .map(|p| p.block.clone());
+        self.locked = Some(LockedValue {
+            block_hash: hash,
+            round: self.round,
+            block,
+        });
+    }
+
     /// Record the node's own vote in the tally (unsigned; the
     /// caller signs and broadcasts it separately). Own votes are
     /// never double-signs: the engine casts at most one vote per
@@ -1520,6 +1658,18 @@ impl Engine {
             VoteType::Prevote => &mut self.prevotes,
             VoteType::Precommit => &mut self.precommits,
         };
+        // C6: never overwrite a held own vote. If the tally
+        // already holds this voter's vote for the round (cast
+        // before a restart and received back via gossip, or a
+        // real signed vote repaired by
+        // `record_own_signed_vote`), that first vote stands —
+        // overwriting it with a new placeholder would hide a
+        // conflict and let the caller broadcast a second,
+        // conflicting signed vote.
+        let round_votes = table.entry(vote.round).or_default();
+        if round_votes.contains_key(&vote.voter) {
+            return;
+        }
         // The caller must have supplied a signature for broadcast;
         // the tally only needs the vote body, so a placeholder
         // signed vote is stored. Signature verification is not
@@ -1530,10 +1680,7 @@ impl Engine {
             signature: [0u8; 64],
             public_key: [0u8; 32],
         };
-        table
-            .entry(vote.round)
-            .or_default()
-            .insert(vote.voter, placeholder);
+        round_votes.insert(vote.voter, placeholder);
     }
 
     /// Record the node's own vote, signed, in the tally. The
@@ -1556,20 +1703,65 @@ impl Engine {
     /// signed vote replaces the placeholder in the finalized
     /// proof as well as in the tally.
     pub fn record_own_signed_vote(&mut self, vote: SignedVote) {
-        let table = match vote.vote.vote_type {
-            VoteType::Prevote => &mut self.prevotes,
-            VoteType::Precommit => &mut self.precommits,
+        // C6 in-memory consistency guard: this API repairs the
+        // placeholder for a vote THIS node cast. Anything else
+        // is refused (ignored, no state change):
+        // - a vote from another voter (a caller bug must not
+        //   rewrite another validator's tally entry or proof),
+        // - a vote for another height,
+        // - a vote whose signature does not verify,
+        // - a vote conflicting with the own vote already held
+        //   for the same (height, round, type) — the first
+        //   signed vote stands; overwriting it would hide a
+        //   double-sign and rewrite finalized proofs.
+        // Disk persistence of the last-signed vote across
+        // restarts is the node layer's half of this guard.
+        if vote.vote.voter != self.my_address
+            || vote.vote.height != self.height
+            || vote.verify(self.chain_id).is_err()
+        {
+            eprintln!(
+                "record_own_signed_vote refused: not a verifiable own vote for height {}",
+                self.height
+            );
+            return;
+        }
+        let held_conflict = {
+            let table = match vote.vote.vote_type {
+                VoteType::Prevote => self.prevotes.get(&vote.vote.round),
+                VoteType::Precommit => self.precommits.get(&vote.vote.round),
+            };
+            table
+                .and_then(|votes| votes.get(&vote.vote.voter))
+                .map_or(false, |existing| {
+                    votes_conflict(&existing.vote, &vote.vote)
+                })
         };
-        table
-            .entry(vote.vote.round)
-            .or_default()
-            .insert(vote.vote.voter, vote.clone());
+        if held_conflict {
+            eprintln!(
+                "record_own_signed_vote refused: conflicting own vote already held at height {} round {}",
+                vote.vote.height, vote.vote.round
+            );
+            return;
+        }
+        if vote.vote.round == self.round {
+            let table = match vote.vote.vote_type {
+                VoteType::Prevote => &mut self.prevotes,
+                VoteType::Precommit => &mut self.precommits,
+            };
+            table
+                .entry(vote.vote.round)
+                .or_default()
+                .insert(vote.vote.voter, vote.clone());
+            self.mark_own_voted(vote.vote.vote_type);
+        }
         if let Some(fin) = self.finalized.as_mut() {
             for sv in fin.precommits.iter_mut() {
                 if sv.vote.voter == vote.vote.voter
                     && sv.vote.height == vote.vote.height
                     && sv.vote.round == vote.vote.round
                     && sv.vote.vote_type == vote.vote.vote_type
+                    && sv.vote.block_hash == vote.vote.block_hash
                 {
                     *sv = vote.clone();
                 }
@@ -1586,6 +1778,7 @@ impl Engine {
                     && sv.vote.height == vote.vote.height
                     && sv.vote.round == vote.vote.round
                     && sv.vote.vote_type == vote.vote.vote_type
+                    && sv.vote.block_hash == vote.vote.block_hash
                 {
                     *sv = vote.clone();
                 }
@@ -1599,6 +1792,11 @@ impl Engine {
     /// precommit per round.
     pub fn take_precommit(&mut self) -> Option<Vote> {
         if self.finalized.is_some() || self.precommitted_round == Some(self.round) {
+            return None;
+        }
+        // C6: same recast guard as `take_prevote`.
+        if self.own_vote_held(VoteType::Precommit) {
+            self.mark_own_voted(VoteType::Precommit);
             return None;
         }
         let choice = self.precommit_choice()?;
@@ -1677,6 +1875,11 @@ impl Engine {
         if self.finalized.is_some() || self.precommitted_round == Some(self.round) {
             return None;
         }
+        // C6: same recast guard as `take_prevote`.
+        if self.own_vote_held(VoteType::Precommit) {
+            self.mark_own_voted(VoteType::Precommit);
+            return None;
+        }
         self.precommitted_round = Some(self.round);
         let vote = Vote {
             voter: self.my_address,
@@ -1749,6 +1952,21 @@ impl Engine {
     /// re-verification is needed here).
     fn insert_current_round_vote(&mut self, vote: SignedVote) -> VoteOutcome {
         debug_assert_eq!(vote.vote.round, self.round);
+        // C6: an own vote observed in the tally — including one
+        // received back via gossip after a restart, or replayed
+        // from the future-round buffer — marks the round as
+        // voted, so the engine can never cast a second,
+        // conflicting vote for it.
+        if vote.vote.voter == self.my_address {
+            self.mark_own_voted(vote.vote.vote_type);
+        }
+        let own_precommit_hash = if vote.vote.voter == self.my_address
+            && vote.vote.vote_type == VoteType::Precommit
+        {
+            vote.vote.block_hash
+        } else {
+            None
+        };
         let table = match vote.vote.vote_type {
             VoteType::Prevote => &mut self.prevotes,
             VoteType::Precommit => &mut self.precommits,
@@ -1774,9 +1992,22 @@ impl Engine {
                 }
                 return VoteOutcome::DoubleSign(evidence);
             }
+            // C6: an own precommit already held (e.g. cast
+            // before a restart) restores the lock it implies.
+            if let Some(hash) = own_precommit_hash {
+                self.restore_own_lock(hash);
+            }
             return VoteOutcome::Duplicate;
         }
         round_votes.insert(vote.vote.voter, vote.clone());
+        // C6: an own precommit for a block implies this node
+        // locked on it when the vote was cast (see
+        // `take_precommit`). Restoring the lock when the vote
+        // is observed after a restart keeps the node prevoting
+        // its locked value instead of a competing block.
+        if let Some(hash) = own_precommit_hash {
+            self.restore_own_lock(hash);
+        }
         // A precommit quorum finalizes the block (if we have the
         // proposal for it; otherwise remember the hash and finalize
         // when the proposal arrives).
@@ -1967,12 +2198,16 @@ impl Engine {
         }
     }
 
-    /// Adopt a finalized block received out-of-band (sync): validate
-    /// the block (chain, height, parent, timestamp, state
-    /// application) without the round/proposer checks, and mark it
-    /// finalized. The caller must have verified the finality proof
-    /// separately (see [`verify_finality_proof`]); the precommits
-    /// are stored with the finalized block as its proof. The
+    /// Adopt a finalized block received out-of-band (sync): verify
+    /// the finality proof, validate the block (chain, height,
+    /// parent, timestamp, state application) without the
+    /// round/proposer checks, and mark it finalized. The proof is
+    /// verified HERE (C4), against this engine's validator set —
+    /// a caller that forgets to verify, or verifies against the
+    /// wrong set or height, can no longer produce fake finality;
+    /// caller-side verification (see [`verify_finality_proof`])
+    /// remains harmless. The precommits are stored with the
+    /// finalized block as its proof. The
     /// evidence is validated like a proposal's (ADR-015) — the
     /// finality proof covers the block hash, not the evidence, so
     /// a sync source must not be able to attach forged evidence —
@@ -1994,6 +2229,11 @@ impl Engine {
                 got: block.header.height,
             });
         }
+        // C4: verify the finality proof itself before trusting
+        // anything else about the block — an empty, garbage, or
+        // wrong-height proof rejects the adoption.
+        verify_finality_proof(self.chain_id, &self.validators, block, &precommits)
+            .map_err(ProposalError::BadFinalityProof)?;
         let proposal = Proposal {
             height: block.header.height,
             round: 0,
@@ -2094,7 +2334,19 @@ impl Engine {
     /// votes for the new round are replayed into the live tally
     /// (ADR-111); buffered votes for rounds left behind are
     /// dropped — the engine never revisits them.
+    ///
+    /// At `u32::MAX` this is a no-op (C2, terminal-safe): the
+    /// round cannot move, so the proposal and the voted flags
+    /// must NOT be cleared — clearing them would let the node
+    /// cast a second, conflicting vote at the same
+    /// (height, round, type), manufacturing double-sign
+    /// evidence against itself. The C2 jump cap makes reaching
+    /// `u32::MAX` practically unreachable; this guard keeps the
+    /// state machine safe even if it is reached.
     pub fn advance_round(&mut self) {
+        if self.round == u32::MAX {
+            return;
+        }
         self.round = self.round.saturating_add(1);
         self.proposal = None;
         self.prevoted_round = None;
@@ -2347,6 +2599,7 @@ mod tests {
             validators: vec![],
             epoch: 0,
             unbonding: BTreeMap::new(),
+            bonded_locked: BTreeSet::new(),
         };
         let mut engine = engine_for(set, addr_of(0x11));
         assert_eq!(engine.proposer_for(0), None);
@@ -3363,6 +3616,44 @@ mod tests {
     }
 
     #[test]
+    fn advance_round_at_max_is_terminal_safe() {
+        // C2: at round u32::MAX, advance_round must not clear
+        // the voted flags or the proposal — clearing them would
+        // let the node cast a second, conflicting vote at the
+        // same (height, round, type). The jump cap makes MAX
+        // unreachable through the public paths; this pins the
+        // terminal guard directly.
+        let (mut state, set, keys) = four_validator_state();
+        state.transition_height = Some(0);
+        let me = addr_of(0x11);
+        let mut engine = engine_for(set, me);
+        engine.round = u32::MAX;
+        let proposer = engine.proposer_for(u32::MAX).unwrap();
+        let block = build_block(
+            &state,
+            0,
+            Hash::zero(),
+            proposer,
+            pubkey_of(&keys, proposer),
+            NOW,
+        );
+        assert_eq!(
+            engine.on_proposal(proposal(block, u32::MAX), &state),
+            ProposalOutcome::Accepted
+        );
+        let vote = engine.take_prevote().expect("prevote at round MAX");
+        assert_eq!(vote.round, u32::MAX);
+        engine.advance_round();
+        assert_eq!(engine.round(), u32::MAX);
+        assert!(engine.has_proposal(), "proposal must survive at MAX");
+        assert!(
+            engine.take_prevote().is_none(),
+            "no second prevote at the same (height, round, type)"
+        );
+        assert!(engine.prevote_timeout().is_none());
+    }
+
+    #[test]
     fn round_votes_complete_when_all_voted_nil() {
         // ADR-112 (audit B1): a round in which every validator
         // has prevoted and precommitted is decided — no later
@@ -3719,25 +4010,31 @@ mod tests {
     }
 
     #[test]
-    fn future_timestamp_proposal_is_valid_but_not_prevoted() {
-        // Layer 2 policy (ADR-010): a proposal stamped far ahead of
-        // the local clock is *valid* (it passes the MTP rule) but
-        // the node refuses to prevote for it.
+    fn future_timestamp_proposal_is_rejected_at_admission() {
+        // Layer 2 policy (ADR-010) as hardened by C9: a live
+        // proposal stamped far ahead of the local clock is
+        // refused at admission (it passes the MTP rule, but
+        // admitting it as a trusted candidate let a tie-break
+        // freeze stall the height on a block no honest node
+        // would prevote). The node casts no prevote for it; the
+        // round times out to nil instead. Finalized far-future
+        // blocks still adopt (see `adopt_finalized`).
         let (state, set, keys) = four_validator_state();
         let me = addr_of(0x11);
         let mut engine = engine_for(set, me);
         let proposer = engine.proposer_for(0).unwrap();
         let block = build_block(&state, 0, Hash::zero(), proposer, pubkey_of(&keys, proposer), NOW + 3600);
-        assert_eq!(
+        assert!(matches!(
             engine.on_proposal(proposal(block, 0), &state),
-            ProposalOutcome::Accepted,
-            "a far-future proposal is valid under the MTP rule"
+            ProposalOutcome::Rejected(ProposalError::TooFarInFuture { .. })
+        ));
+        assert!(!engine.has_proposal());
+        assert!(
+            engine.take_prevote().is_none(),
+            "no prevote is cast for a refused far-future proposal"
         );
-        let prevote = engine.take_prevote().expect("the node still votes");
-        assert_eq!(
-            prevote.block_hash, None,
-            "the Layer 2 policy refuses to prevote a far-future proposal"
-        );
+        let timeout = engine.prevote_timeout().expect("timeout still votes");
+        assert_eq!(timeout.block_hash, None);
     }
 
     #[test]

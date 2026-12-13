@@ -170,6 +170,7 @@ impl Config {
         let mut rpc_socket: Option<String> = None;
         let mut advertise_addr: Option<String> = None;
 
+        let mut seen_keys: Vec<&str> = Vec::new();
         for (lineno, raw) in text.lines().enumerate() {
             let line = raw.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -183,6 +184,16 @@ impl Config {
                 })?;
             let key = key.trim();
             let value = value.trim();
+            // Audit R10: a duplicate key used to win silently
+            // (last value kept). Two values for one key is
+            // ambiguous — the file must say one thing.
+            if seen_keys.contains(&key) {
+                return Err(ConfigError::InvalidValue {
+                    key: key.to_string(),
+                    reason: format!("duplicate config key '{key}' (line {})", lineno + 1),
+                });
+            }
+            seen_keys.push(key);
             match key {
                 "chain_id" => {
                     chain_id =
@@ -233,7 +244,7 @@ impl Config {
             }
         }
 
-        Ok(Self {
+        let cfg = Self {
             chain_id: chain_id.ok_or(ConfigError::MissingKey("chain_id"))?,
             listen_addr: listen_addr.ok_or(ConfigError::MissingKey("listen_addr"))?,
             key_file: key_file.ok_or(ConfigError::MissingKey("key_file"))?,
@@ -242,7 +253,13 @@ impl Config {
             rpc_addr: rpc_addr.unwrap_or_else(|| DEFAULT_RPC_ADDR.to_string()),
             rpc_socket,
             advertise_addr,
-        })
+        };
+        // Fail loudly at parse time (audit R10): a config
+        // that parses but is semantically invalid (zero
+        // chain id, escaping key path, unrenderable string)
+        // must not reach `run`.
+        cfg.validate()?;
+        Ok(cfg)
     }
 
     /// Load configuration from a file.
@@ -253,6 +270,7 @@ impl Config {
 
     /// Write configuration to a file. Refuses to overwrite.
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
+        self.validate()?;
         if path.exists() {
             return Err(ConfigError::InvalidValue {
                 key: path.display().to_string(),
@@ -263,7 +281,9 @@ impl Config {
         Ok(())
     }
 
-    /// Validate semantic rules: nonzero chain id, non-empty key file.
+    /// Validate semantic rules: nonzero chain id, a plain
+    /// key-file name inside the data directory, and string
+    /// values the file format can render back faithfully.
     /// Address-format validation of `listen_addr` is done by the CLI
     /// via the networking crate.
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -273,10 +293,19 @@ impl Config {
                 reason: "chain_id must be nonzero".to_string(),
             });
         }
-        if self.key_file.is_empty() {
+        // Audit R7/R10: `key_path` joins the key file onto
+        // the datadir, so an absolute path or `../` would
+        // silently read a key outside it (a copied config
+        // bundle must not redirect the node's identity).
+        // Require a plain file name: one path component, no
+        // separators, not `.`/`..`.
+        if !is_plain_file_name(&self.key_file) {
             return Err(ConfigError::InvalidValue {
                 key: "key_file".to_string(),
-                reason: "key_file must not be empty".to_string(),
+                reason: format!(
+                    "key_file '{}' must be a plain file name inside the data directory (no path separators, no '..')",
+                    self.key_file
+                ),
             });
         }
         if let Some(socket) = &self.rpc_socket {
@@ -287,6 +316,33 @@ impl Config {
                 });
             }
         }
+        // Audit R10: `render` writes string values inside
+        // quotes with no escaping, so a value containing a
+        // quote or control character would not round-trip
+        // (and could smuggle extra config lines). Reject
+        // such values instead of rendering a corrupt file.
+        for (key, value) in [
+            ("listen_addr", &self.listen_addr),
+            ("key_file", &self.key_file),
+            ("rpc_addr", &self.rpc_addr),
+        ] {
+            check_renderable(key, value)?;
+        }
+        for addr in &self.bootstrap {
+            check_renderable("bootstrap", addr)?;
+            if addr.contains(',') {
+                return Err(ConfigError::InvalidValue {
+                    key: "bootstrap".to_string(),
+                    reason: format!("bootstrap entry '{addr}' must not contain ','"),
+                });
+            }
+        }
+        if let Some(socket) = &self.rpc_socket {
+            check_renderable("rpc_socket", socket)?;
+        }
+        if let Some(addr) = &self.advertise_addr {
+            check_renderable("advertise_addr", addr)?;
+        }
         Ok(())
     }
 
@@ -294,6 +350,30 @@ impl Config {
     pub fn key_path(&self, datadir: &Path) -> PathBuf {
         datadir.join(&self.key_file)
     }
+}
+
+/// True when `name` is a plain file name: non-empty, a
+/// single path component, no separators, not `.` or `..`.
+/// Shared shape with the agent config's key file rule.
+pub(crate) fn is_plain_file_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && Path::new(name).components().count() == 1
+}
+
+/// Reject a string value the config file format cannot
+/// render back faithfully (quotes / control characters).
+fn check_renderable(key: &str, value: &str) -> Result<(), ConfigError> {
+    if value.contains('"') || value.chars().any(|c| c.is_control()) {
+        return Err(ConfigError::InvalidValue {
+            key: key.to_string(),
+            reason: format!("value for '{key}' must not contain quotes or control characters"),
+        });
+    }
+    Ok(())
 }
 
 /// Parse `"..."` (no escapes). Returns `None` if not quoted.
@@ -412,6 +492,40 @@ mod tests {
         // A config without the key still parses.
         let text = "chain_id = 99\nlisten_addr = \"10.0.0.1:9333\"\nkey_file = \"node_key\"\n";
         assert_eq!(Config::parse(text).unwrap().advertise_addr, None);
+    }
+
+    #[test]
+    fn parse_rejects_duplicates_zero_chain_and_escaping_key_file() {
+        // Audit R10/R7: duplicate keys, a zero chain id,
+        // and a key_file that escapes the datadir all fail
+        // at parse time instead of silently winning or
+        // redirecting the node's key.
+        let dup = "chain_id = 99\nchain_id = 100\nlisten_addr = \"127.0.0.1:9333\"\nkey_file = \"node_key\"\n";
+        assert!(matches!(
+            Config::parse(dup),
+            Err(ConfigError::InvalidValue { .. })
+        ));
+        let zero = "chain_id = 0\nlisten_addr = \"127.0.0.1:9333\"\nkey_file = \"node_key\"\n";
+        assert!(matches!(
+            Config::parse(zero),
+            Err(ConfigError::InvalidValue { .. })
+        ));
+        for bad_key in ["../node_key", "/etc/node_key", "sub/node_key", "..", ""] {
+            let text = format!(
+                "chain_id = 99\nlisten_addr = \"127.0.0.1:9333\"\nkey_file = \"{bad_key}\"\n"
+            );
+            assert!(
+                matches!(Config::parse(&text), Err(ConfigError::InvalidValue { .. })),
+                "key_file {bad_key:?} must be rejected"
+            );
+        }
+        // A value with an embedded quote cannot round-trip
+        // through render: rejected.
+        let quoted = "chain_id = 99\nlisten_addr = \"127.0.0.1:9333\"\nkey_file = \"node\"key\"\n";
+        assert!(matches!(
+            Config::parse(quoted),
+            Err(ConfigError::InvalidValue { .. })
+        ));
     }
 
     #[test]

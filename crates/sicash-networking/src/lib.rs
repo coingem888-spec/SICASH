@@ -41,7 +41,8 @@ mod tls;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -297,6 +298,42 @@ pub const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Time allowed to establish a TCP connection.
 pub const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum time one socket write may block before the peer is
+/// treated as dead (audit N4). Every peer socket carries this
+/// as its write timeout: a peer that completes the handshake
+/// and then stops reading fills its socket buffer, and without
+/// a write timeout the node's main loop — the only writer —
+/// would block inside `write_tls` forever, freezing consensus.
+/// On a write timeout the send fails and the peer is
+/// disconnected. 10 s is far above any healthy loopback/LAN
+/// write and far below the node's watchdog horizon.
+pub const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Maximum simultaneous peer connections (audit N3). Each
+/// connection costs a reader thread, TLS state, and a share of
+/// every broadcast; identities are free keypairs, so without a
+/// cap a sybil flood grows threads and memory without bound.
+/// New connections beyond the cap are refused (inbound: with a
+/// `HelloReject` naming the limit; outbound: the dial fails).
+pub const MAX_PEERS: usize = 128;
+
+/// Maximum inbound connections in the TLS/Hello handshake at
+/// once (audit N3). The handshake runs on a spawned thread per
+/// accepted socket; without a bound, a connection flood spawns
+/// threads faster than handshakes time out. Accepted sockets
+/// beyond this bound are closed immediately, before any thread
+/// is spawned.
+pub const MAX_PENDING_INBOUND: usize = 32;
+
+/// Capacity of the inbound message channel to the node's main
+/// loop (audit N3). Bounded so a flooding peer applies
+/// backpressure through its reader thread (which blocks on a
+/// full channel, closing the TCP window) instead of growing
+/// an unbounded queue in memory. The node drains the channel
+/// every 100 ms tick, so 4096 messages is several ticks of
+/// headroom for honest bursts.
+pub const INBOUND_CHANNEL_CAPACITY: usize = 4096;
 
 /// A message that may travel between peers.
 ///
@@ -745,27 +782,16 @@ fn try_take_frame(pending: &mut Vec<u8>) -> Result<Option<WireMessage>, FrameErr
         .map_err(|e| FrameError::BadPayload(e.to_string()))
 }
 
-/// One TLS pump step: read encrypted bytes from `read_sock`,
-/// process them, and drain decrypted plaintext into `pending`.
-/// Returns `Ok(true)` when the peer has closed (TCP EOF or clean
-/// `close_notify`); the caller still parses `pending` for a final
-/// complete frame before dropping the connection. Returns
-/// `Ok(false)` when the socket timed out with nothing new — the
-/// caller loops (the socket timeout paces the loop).
-fn pump_tls(
+/// Process any already-deframed packets and drain decrypted
+/// plaintext into `pending`. Returns `Ok(true)` on clean
+/// `close_notify`.
+fn drain_plaintext(
     conn: &mut tls::TlsConnection,
-    read_sock: &mut TcpStream,
     pending: &mut Vec<u8>,
 ) -> Result<bool, FrameError> {
-    let mut closed = false;
-    match conn.read_tls(read_sock) {
-        Ok(0) => closed = true, // TCP EOF.
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(false),
-        Err(e) => return Err(FrameError::Io(e.to_string())),
-    }
     conn.process_new_packets()
         .map_err(|e| FrameError::Io(e.to_string()))?;
+    let mut closed = false;
     loop {
         let mut buf = [0u8; 8192];
         match conn.read_plaintext(&mut buf) {
@@ -779,6 +805,134 @@ fn pump_tls(
         }
     }
     Ok(closed)
+}
+
+/// One TLS pump step: drain any plaintext the session already
+/// holds, else read encrypted bytes from `read_sock`, process
+/// them, and drain decrypted plaintext into `pending`.
+/// Returns `Ok(true)` when the peer has closed (TCP EOF or clean
+/// `close_notify`); the caller still parses `pending` for a final
+/// complete frame before dropping the connection. Returns
+/// `Ok(false)` when the socket timed out with nothing new — the
+/// caller loops (the socket timeout paces the loop).
+///
+/// The drain-first order matters: the handshake driver calls
+/// `process_new_packets` itself, so when the peer's Finished
+/// and its first application record (the Hello) arrive in one
+/// TCP segment, the Hello plaintext is already sitting in the
+/// session's received-plaintext buffer when the handshake
+/// completes. Reading the socket first would block for the
+/// full socket timeout waiting for bytes that already
+/// arrived — and the peer, waiting for our Hello reply,
+/// sends nothing more: the handshake wedges until the
+/// Hello deadline kills it.
+fn pump_tls(
+    conn: &mut tls::TlsConnection,
+    read_sock: &mut TcpStream,
+    pending: &mut Vec<u8>,
+) -> Result<bool, FrameError> {
+    let pending_before = pending.len();
+    let closed = drain_plaintext(conn, pending)?;
+    if closed || pending.len() > pending_before {
+        return Ok(closed);
+    }
+    let mut closed = false;
+    match conn.read_tls(read_sock) {
+        Ok(0) => closed = true, // TCP EOF.
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(false),
+        // Backpressure, not corruption: process + drain
+        // below empties the plaintext buffer, and the
+        // caller's next pump can read again.
+        Err(e) if e.to_string().contains("received plaintext buffer full") => {}
+        Err(e) => return Err(FrameError::Io(e.to_string())),
+    }
+    Ok(closed || drain_plaintext(conn, pending)?)
+}
+
+/// Flush every TLS record rustls currently wants to send.
+/// `write_tls` writes one record chunk per call, so loop until
+/// rustls reports nothing left; a write that makes no progress
+/// while rustls still wants to write is an error, never a spin.
+///
+/// `deadline` bounds the WHOLE flush, not just one syscall
+/// (audit N4): a per-syscall `SO_SNDTIMEO` alone does not
+/// stop a non-reading peer — kernel send-buffer autotuning
+/// keeps granting small amounts of space, each `write`
+/// returns partial progress inside its timeout, and the
+/// frame trickles forever. Re-arming the socket timeout to
+/// the time left before `deadline` makes the send fail once
+/// the budget is spent, however the bytes trickled.
+fn flush_tls(
+    conn: &mut tls::TlsConnection,
+    write_sock: &mut TcpStream,
+    deadline: Instant,
+) -> Result<(), NetworkError> {
+    while conn.wants_write() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(NetworkError::DialFailed(
+                "TLS write timed out (peer not reading)".to_string(),
+            ));
+        }
+        write_sock
+            .set_write_timeout(Some(remaining))
+            .map_err(|e| NetworkError::DialFailed(format!("TLS write failed: {e}")))?;
+        let n = conn
+            .write_tls(write_sock)
+            .map_err(|e| NetworkError::DialFailed(format!("TLS write failed: {e}")))?;
+        if n == 0 && conn.wants_write() {
+            return Err(NetworkError::DialFailed(
+                "TLS write made no progress".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Queue a whole frame for TLS encryption and flush it,
+/// honouring partial `write_plaintext` counts. rustls accepts
+/// at most its sendable-buffer limit (64 KiB by default) per
+/// call: a single `write_plaintext` of a larger frame queues
+/// only part of it, and ignoring the returned count silently
+/// truncates the frame — the peer waits forever for the rest
+/// (audit N4 side-finding). Loop until every byte is queued,
+/// flushing between chunks so the buffer drains and the next
+/// chunk fits.
+fn write_all_plaintext(
+    conn: &mut tls::TlsConnection,
+    write_sock: &mut TcpStream,
+    frame: &[u8],
+) -> Result<(), NetworkError> {
+    // One budget for the whole frame (audit N4): a peer that
+    // stops reading must error this send within
+    // `WRITE_TIMEOUT`, not trickle it indefinitely.
+    let deadline = Instant::now() + WRITE_TIMEOUT;
+    let mut offset = 0;
+    while offset < frame.len() {
+        let n = conn
+            .write_plaintext(&frame[offset..])
+            .map_err(|e| NetworkError::DialFailed(format!("TLS write failed: {e}")))?;
+        if n == 0 {
+            // Sendable buffer full: flush what is queued, then
+            // retry. No progress after a flush means the
+            // session is broken — error instead of spinning.
+            flush_tls(conn, write_sock, deadline)?;
+            let n = conn
+                .write_plaintext(&frame[offset..])
+                .map_err(|e| NetworkError::DialFailed(format!("TLS write failed: {e}")))?;
+            if n == 0 {
+                return Err(NetworkError::DialFailed(
+                    "TLS send buffer made no progress".to_string(),
+                ));
+            }
+            offset += n;
+        } else {
+            offset += n;
+        }
+        flush_tls(conn, write_sock, deadline)?;
+    }
+    flush_tls(conn, write_sock, deadline)
 }
 
 /// Write one length-prefixed frame over an established TLS
@@ -798,11 +952,7 @@ fn write_tls_frame(
     let mut frame = Vec::with_capacity(4 + payload.len());
     frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
     frame.extend_from_slice(&payload);
-    conn.write_plaintext(&frame)
-        .map_err(|e| NetworkError::DialFailed(format!("TLS write failed: {e}")))?;
-    conn.write_tls(write_sock)
-        .map_err(|e| NetworkError::DialFailed(format!("TLS write failed: {e}")))?;
-    Ok(())
+    write_all_plaintext(conn, write_sock, &frame)
 }
 
 /// Read one length-prefixed frame over an established TLS
@@ -865,7 +1015,7 @@ fn send_hello_reject(
 /// the remote side's verdict rather than a bare EOF.
 fn verify_hello_and_tls_binding(
     hello: &WireMessage,
-    tls_pubkey: Option<[u8; 32]>,
+    peer_cert: Option<rustls::pki_types::CertificateDer<'static>>,
     expected_chain_id: u64,
 ) -> Result<PeerId, NetworkError> {
     if let WireMessage::HelloReject { reason } = hello {
@@ -906,8 +1056,16 @@ fn verify_hello_and_tls_binding(
         chain_id,
     )
     .map_err(NetworkError::BadHello)?;
-    match tls_pubkey {
-        Some(key) if key == public_key => Ok(peer_id),
+    // Bind the peer id to the TLS session (audit N2): the
+    // certificate the peer proved possession of during the
+    // handshake must be a well-formed self-signed Ed25519
+    // certificate whose key IS the Hello's public key
+    // (`cert_pubkey_matches` re-verifies the self-signature
+    // and compares the key). Without this binding a peer
+    // could present one identity to TLS and claim another in
+    // its Hello.
+    match peer_cert {
+        Some(cert) if tls::cert_pubkey_matches(&cert, &public_key) => Ok(peer_id),
         Some(_) => Err(NetworkError::BadHello(
             "TLS certificate key does not match Hello public key".to_string(),
         )),
@@ -915,13 +1073,6 @@ fn verify_hello_and_tls_binding(
             "peer presented no TLS certificate".to_string(),
         )),
     }
-}
-
-/// The peer's Ed25519 public key from its TLS certificate, if it
-/// presented a well-formed self-signed one.
-fn tls_peer_pubkey(conn: &tls::TlsConnection) -> Option<[u8; 32]> {
-    let cert = conn.peer_certificate_der()?;
-    tls::verify_cert_self_signed(&cert).ok()
 }
 
 /// A message received from a peer.
@@ -1036,11 +1187,14 @@ impl TlsPeer {
         frame.extend_from_slice(&payload);
         let mut conn = self.conn.lock().unwrap();
         let mut sock = self.write_sock.lock().unwrap();
-        conn.write_plaintext(&frame)
-            .map_err(|e| NetworkError::DialFailed(format!("TLS write failed: {e}")))?;
-        conn.write_tls(&mut *sock)
-            .map_err(|e| NetworkError::DialFailed(format!("TLS write failed: {e}")))?;
-        Ok(())
+        // Queue the WHOLE frame (partial `write_plaintext`
+        // counts honoured, flushed between chunks) and let the
+        // socket's write timeout bound the blocking writes: a
+        // peer that stops reading errors this send within
+        // `WRITE_TIMEOUT`, and `TcpNetwork::send` then drops
+        // the peer instead of the main loop freezing (audit
+        // N4).
+        write_all_plaintext(&mut conn, &mut sock, &frame)
     }
 
     /// Shut the socket down (both directions) so the reader
@@ -1090,7 +1244,7 @@ pub struct TcpNetwork {
     tls_server: Arc<rustls::ServerConfig>,
     tls_client: Arc<rustls::ClientConfig>,
     streams: Arc<Mutex<HashMap<PeerId, Arc<TlsPeer>>>>,
-    inbound_tx: Sender<Inbound>,
+    inbound_tx: SyncSender<Inbound>,
 }
 
 impl TcpNetwork {
@@ -1134,7 +1288,9 @@ impl TcpNetwork {
             .map_err(|e| NetworkError::BindFailed(format!("TLS server config: {e}")))?;
         let tls_client = tls::client_config(&certified)
             .map_err(|e| NetworkError::BindFailed(format!("TLS client config: {e}")))?;
-        let (tx, rx) = channel::<Inbound>();
+        // Bounded (audit N3): a flooding peer's reader thread
+        // blocks on a full channel instead of growing memory.
+        let (tx, rx) = sync_channel::<Inbound>(INBOUND_CHANNEL_CAPACITY);
         let net = Self {
             local_peer_id,
             listen_addr: actual_addr.clone(),
@@ -1153,6 +1309,11 @@ impl TcpNetwork {
         let self_key = signing_key.clone();
         let self_chain_id = chain_id;
         let server_config = Arc::clone(&net.tls_server);
+        // In-flight inbound handshakes (audit N3): shared
+        // between the accept loop and the handshake threads so
+        // the accept loop can refuse sockets beyond the bound
+        // instead of spawning unbounded threads.
+        let inbound_pending = Arc::new(AtomicUsize::new(0));
         std::thread::Builder::new()
             .name("sicash-listener".to_string())
             .spawn(move || {
@@ -1165,6 +1326,7 @@ impl TcpNetwork {
                     self_key,
                     self_chain_id,
                     server_config,
+                    inbound_pending,
                 )
             })
             .map_err(|e| NetworkError::BindFailed(format!("listener thread: {e}")))?;
@@ -1232,6 +1394,12 @@ impl TcpNetwork {
         stream
             .set_read_timeout(Some(HELLO_TIMEOUT))
             .map_err(|e| NetworkError::DialFailed(e.to_string()))?;
+        // Bound every write on this socket from the handshake
+        // on (audit N4): the timeout is a socket option, so
+        // the cloned write half shares it.
+        stream
+            .set_write_timeout(Some(WRITE_TIMEOUT))
+            .map_err(|e| NetworkError::DialFailed(e.to_string()))?;
         let mut write_sock = stream
             .try_clone()
             .map_err(|e| NetworkError::DialFailed(e.to_string()))?;
@@ -1249,7 +1417,7 @@ impl TcpNetwork {
             Instant::now() + HELLO_TIMEOUT,
         )
         .map_err(|e| NetworkError::BadHello(format!("TLS handshake with {addr} failed: {e}")))?;
-        let tls_pubkey = tls_peer_pubkey(&conn);
+        let peer_cert = conn.peer_certificate_der();
         // ADR-113: the Hello carries (and signs) the advertised
         // address, not the bound one — a wildcard-bound node
         // must not tell peers to dial 0.0.0.0.
@@ -1297,7 +1465,7 @@ impl TcpNetwork {
         // verification of the peer's Hello is answered with our
         // own rejection frame, so the peer's operator sees why
         // we dropped them instead of a bare EOF on their side.
-        let remote = match verify_hello_and_tls_binding(&hello, tls_pubkey, self.chain_id) {
+        let remote = match verify_hello_and_tls_binding(&hello, peer_cert, self.chain_id) {
             Ok(id) => id,
             Err(e) => {
                 if let NetworkError::BadHello(reason) = &e {
@@ -1325,6 +1493,13 @@ impl TcpNetwork {
             let _ = std::thread::Builder::new()
                 .name("sicash-conn".to_string())
                 .spawn(move || read_loop(shared_conn, stream, streams, inbound_tx, remote));
+        } else if !self.is_connected(&remote) {
+            // Not a duplicate (that keeps the existing
+            // connection and reports success): the peer cap
+            // refused the registration (audit N3).
+            return Err(NetworkError::DialFailed(format!(
+                "peer connection limit ({MAX_PEERS}) reached"
+            )));
         }
         Ok(remote)
     }
@@ -1332,9 +1507,11 @@ impl TcpNetwork {
     /// Register a TLS connection under a peer id. If a connection
     /// to that peer already exists, the new connection is dropped
     /// (its reader is never spawned) and `None` is returned — the
-    /// first connection wins, deterministically. Otherwise the
-    /// shared connection is stored for the writer and returned
-    /// for the caller's reader thread.
+    /// first connection wins, deterministically. The same
+    /// `None` is returned when the peer cap (`MAX_PEERS`, audit
+    /// N3) is full and this is a new peer. Otherwise the shared
+    /// connection is stored for the writer and returned for the
+    /// caller's reader thread.
     fn register(
         &self,
         conn: tls::TlsConnection,
@@ -1344,6 +1521,9 @@ impl TcpNetwork {
         let mut streams = self.streams.lock().unwrap();
         if streams.contains_key(&peer) {
             return None; // Drop `conn` and `write_sock`: duplicate.
+        }
+        if streams.len() >= MAX_PEERS {
+            return None; // Drop `conn` and `write_sock`: at cap.
         }
         let shared = Arc::new(Mutex::new(conn));
         streams.insert(
@@ -1418,27 +1598,51 @@ impl TcpNetwork {
 /// gets a reader thread; the TLS handshake and Hello exchange
 /// happen on that thread (inbound), and the stream is registered
 /// only after a valid, TLS-bound Hello arrives.
+/// RAII counter for one in-flight inbound handshake (audit
+/// N3): the accept loop increments the shared count before
+/// spawning the handshake thread; the guard decrements it
+/// when the handshake finishes (registration or refusal), so
+/// established connections are governed by `MAX_PEERS`, not
+/// by the handshake bound.
+struct PendingInboundGuard(Arc<AtomicUsize>);
+
+impl Drop for PendingInboundGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 fn accept_loop(
     listener: TcpListener,
     streams: Arc<Mutex<HashMap<PeerId, Arc<TlsPeer>>>>,
-    inbound_tx: Sender<Inbound>,
+    inbound_tx: SyncSender<Inbound>,
     self_id: PeerId,
     self_addr: PeerAddress,
     self_key: SigningKey,
     self_chain_id: u64,
     server_config: Arc<rustls::ServerConfig>,
+    inbound_pending: Arc<AtomicUsize>,
 ) {
     for conn in listener.incoming() {
         let stream = match conn {
             Ok(s) => s,
             Err(_) => continue, // Listener errors are transient; keep accepting.
         };
+        // Bound concurrent handshakes (audit N3): beyond the
+        // bound, close the socket without spawning a thread —
+        // a connection flood must not become a thread flood.
+        if inbound_pending.load(Ordering::SeqCst) >= MAX_PENDING_INBOUND {
+            drop(stream);
+            continue;
+        }
+        inbound_pending.fetch_add(1, Ordering::SeqCst);
+        let guard = PendingInboundGuard(Arc::clone(&inbound_pending));
         let streams = Arc::clone(&streams);
         let inbound_tx = inbound_tx.clone();
         let self_addr = self_addr.clone();
         let self_key = self_key.clone();
         let server_config = Arc::clone(&server_config);
-        let _ = std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("sicash-conn".to_string())
             .spawn(move || {
                 handle_inbound(
@@ -1450,8 +1654,15 @@ fn accept_loop(
                     self_key,
                     self_chain_id,
                     server_config,
+                    guard,
                 )
             });
+        if spawned.is_err() {
+            // Thread spawn failed: the guard was moved into
+            // the closure and dropped with it, so the count
+            // is already corrected.
+            continue;
+        }
     }
 }
 
@@ -1473,14 +1684,21 @@ fn accept_loop(
 fn handle_inbound(
     mut stream: TcpStream,
     streams: Arc<Mutex<HashMap<PeerId, Arc<TlsPeer>>>>,
-    inbound_tx: Sender<Inbound>,
+    inbound_tx: SyncSender<Inbound>,
     self_id: PeerId,
     self_addr: PeerAddress,
     self_key: SigningKey,
     self_chain_id: u64,
     server_config: Arc<rustls::ServerConfig>,
+    pending_guard: PendingInboundGuard,
 ) {
     let _ = stream.set_read_timeout(Some(HELLO_TIMEOUT));
+    // Bound every write on this socket from the handshake on
+    // (audit N4): a peer that never reads must not block the
+    // handshake flush or any later send indefinitely. The
+    // timeout is a socket option, so the cloned write half
+    // shares it.
+    let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
     let mut write_sock = match stream.try_clone() {
         Ok(s) => s,
         Err(_) => return,
@@ -1489,17 +1707,18 @@ fn handle_inbound(
         Ok(c) => tls::TlsConnection::Server(c),
         Err(_) => return,
     };
-    if tls::complete_handshake(
+    if let Err(e) = tls::complete_handshake(
         &mut conn,
         &mut stream,
         &mut write_sock,
         Instant::now() + HELLO_TIMEOUT,
-    )
-    .is_err()
-    {
-        return; // Not a TLS peer, or the handshake failed: close.
+    ) {
+        // Not a TLS peer, or the handshake failed: close.
+        // Logged, not silent (Phase D G3 lesson).
+        eprintln!("inbound TLS handshake failed: {e}");
+        return;
     }
-    let tls_pubkey = tls_peer_pubkey(&conn);
+    let peer_cert = conn.peer_certificate_der();
     let mut pending = Vec::new();
     let hello = match read_tls_frame(
         &mut conn,
@@ -1508,7 +1727,11 @@ fn handle_inbound(
         Instant::now() + HELLO_TIMEOUT,
     ) {
         Ok(m) => m,
-        Err(_) => return, // No valid first frame: close, no registration.
+        Err(e) => {
+            // No valid first frame: close, no registration.
+            eprintln!("inbound hello frame failed: {e}");
+            return;
+        }
     };
     // Phase 9 (ADR-043) + Phase 10 (ADR-049): verify the Hello
     // before answering it, and bind it to the TLS certificate.
@@ -1524,7 +1747,7 @@ fn handle_inbound(
         .peer_addr()
         .map(|a| a.to_string())
         .unwrap_or_else(|_| "<unknown>".to_string());
-    let remote = match verify_hello_and_tls_binding(&hello, tls_pubkey, self_chain_id) {
+    let remote = match verify_hello_and_tls_binding(&hello, peer_cert, self_chain_id) {
         Ok(id) => id,
         Err(NetworkError::BadHello(reason)) => {
             if reason.starts_with("peer rejected our hello") {
@@ -1542,6 +1765,21 @@ fn handle_inbound(
     };
     if remote == self_id {
         return; // Our own dial looped back; ignore.
+    }
+    // Peer cap (audit N3): refuse a NEW peer beyond
+    // `MAX_PEERS` with a named rejection, so its operator
+    // sees the limit instead of a bare EOF. A peer we are
+    // already connected to (simultaneous dial) still gets
+    // its Hello reply below and is dropped as a duplicate.
+    {
+        let map = streams.lock().unwrap();
+        if !map.contains_key(&remote) && map.len() >= MAX_PEERS {
+            drop(map);
+            let reason = format!("peer connection limit ({MAX_PEERS}) reached");
+            eprintln!("hello rejected from peer {peer_addr}: {reason}");
+            send_hello_reject(&mut conn, &mut write_sock, &reason);
+            return;
+        }
     }
     let (public_key, signature) = sign_hello(
         &self_key,
@@ -1572,6 +1810,9 @@ fn handle_inbound(
         if map.contains_key(&remote) {
             return; // Duplicate connection: first one wins.
         }
+        if map.len() >= MAX_PEERS {
+            return; // Cap filled during our handshake (audit N3).
+        }
         let shared = Arc::new(Mutex::new(conn));
         map.insert(
             remote,
@@ -1582,6 +1823,9 @@ fn handle_inbound(
         );
         shared
     };
+    // Handshake complete: the connection is now governed by
+    // the peer cap, not the pending-handshake bound.
+    drop(pending_guard);
     // Deliver the Hello itself so the node learns the peer's
     // listen address for peer exchange.
     let _ = inbound_tx.send(Inbound {
@@ -1619,7 +1863,7 @@ fn read_loop(
     conn: Arc<Mutex<tls::TlsConnection>>,
     mut read_sock: TcpStream,
     streams: Arc<Mutex<HashMap<PeerId, Arc<TlsPeer>>>>,
-    inbound_tx: Sender<Inbound>,
+    inbound_tx: SyncSender<Inbound>,
     remote: PeerId,
 ) {
     use std::io::{Cursor, Read};
@@ -1658,70 +1902,92 @@ fn read_loop(
         // 2. Lock the TLS connection ONLY for in-memory work:
         //    feed the raw bytes, process packets, drain plaintext.
         //    The guard is dropped before any map lock is taken.
+        //
+        //    Feed/process/drain repeat until the fed bytes are
+        //    consumed and no more plaintext comes out. The
+        //    interleave matters: rustls caps its received-
+        //    plaintext buffer at 16 KiB and `read_tls` fails
+        //    with "received plaintext buffer full" while it
+        //    is full — backpressure, not corruption. The old
+        //    loop fed up to 8 `read_tls` calls before draining
+        //    (processing packets only on no-progress, without
+        //    draining), so one full 16 KiB record made the
+        //    next `read_tls` error and the connection was
+        //    dropped mid-frame — every frame over ~16 KiB
+        //    wedged or killed the connection once the sender
+        //    stopped truncating at 64 KiB (audit N4 fix
+        //    exposed this). Draining between feeds keeps the
+        //    buffer empty, so `read_tls` only errors on real
+        //    garbage.
         let mut feed_failed = false;
         {
             let mut c = conn.lock().unwrap();
-            if !feed.is_empty() {
-                let mut cursor = Cursor::new(&feed);
-                // Feed until the cursor is exhausted. Normally one
-                // `read_tls` consumes the whole chunk; the loop
-                // covers the deframer-near-full case (process
-                // packets to make room, then retry). A `read_tls`
-                // on a non-empty cursor never returns Ok(0) for
-                // EOF (the cursor is not the socket), so Ok(0)
-                // with bytes left means the deframer is full.
-                for _ in 0..8 {
-                    let pos = cursor.position() as usize;
-                    if pos >= feed.len() {
-                        break;
-                    }
+            let mut cursor = Cursor::new(&feed);
+            loop {
+                let pos_before = cursor.position() as usize;
+                let pending_before = pending.len();
+                let mut read_tls_failed = false;
+                if pos_before < feed.len() {
                     match c.read_tls(&mut cursor) {
-                        Ok(_) => {
-                            if cursor.position() as usize == pos {
-                                // No progress: deframer full.
-                                // Drain it, then retry next pass;
-                                // if still stuck, keep the rest as
-                                // leftover for the next iteration.
-                                if c.process_new_packets().is_err() {
-                                    feed_failed = true;
-                                    break;
-                                }
-                            }
+                        Ok(_) => {}
+                        Err(e)
+                            if e.to_string().contains("received plaintext buffer full") =>
+                        {
+                            // Backpressure: process + drain
+                            // below, then retry feeding.
+                            read_tls_failed = true;
                         }
                         Err(_) => {
-                            // Bad TLS record (or a full deframer
-                            // that draining did not fix): the peer
-                            // sent garbage; end the connection.
+                            // Bad TLS record: the peer sent
+                            // garbage; end the connection.
                             feed_failed = true;
                             break;
                         }
                     }
                 }
-                let consumed = cursor.position() as usize;
-                if consumed < feed.len() {
-                    leftover = feed[consumed..].to_vec();
-                }
-            }
-            if !feed_failed {
                 if c.process_new_packets().is_err() {
                     feed_failed = true;
-                } else {
-                    loop {
-                        let mut buf = [0u8; 8192];
-                        match c.read_plaintext(&mut buf) {
-                            Ok(0) => {
-                                closed = true; // Clean close_notify.
-                                break;
-                            }
-                            Ok(n) => pending.extend_from_slice(&buf[..n]),
-                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                            Err(_) => {
-                                feed_failed = true;
-                                break;
-                            }
+                    break;
+                }
+                loop {
+                    let mut buf = [0u8; 8192];
+                    match c.read_plaintext(&mut buf) {
+                        Ok(0) => {
+                            closed = true; // Clean close_notify.
+                            break;
+                        }
+                        Ok(n) => pending.extend_from_slice(&buf[..n]),
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(_) => {
+                            feed_failed = true;
+                            break;
                         }
                     }
                 }
+                if feed_failed {
+                    break;
+                }
+                let pos_after = cursor.position() as usize;
+                let progressed =
+                    pos_after > pos_before || pending.len() > pending_before;
+                if pos_after >= feed.len() && pending.len() == pending_before {
+                    break; // All fed; nothing left to process.
+                }
+                if !progressed {
+                    // No forward progress possible: if
+                    // `read_tls` is erroring even after a
+                    // drain, the stream is broken — end the
+                    // connection instead of spinning on the
+                    // same leftover forever.
+                    if read_tls_failed {
+                        feed_failed = true;
+                    }
+                    break;
+                }
+            }
+            let consumed = cursor.position() as usize;
+            if consumed < feed.len() {
+                leftover = feed[consumed..].to_vec();
             }
         } // Connection guard dropped here.
         if feed_failed {
@@ -1732,6 +1998,22 @@ fn read_loop(
         loop {
             match try_take_frame(&mut pending) {
                 Ok(Some(msg)) => {
+                    // A Hello is only ever the FIRST message on
+                    // a connection, and the handshake already
+                    // consumed and verified it (audit N2). A
+                    // Hello arriving here is a second Hello
+                    // mid-connection — the peerbook-poisoning
+                    // vector: it could claim another peer's id
+                    // and address. Drop the connection; never
+                    // forward it to the node.
+                    if matches!(msg, WireMessage::Hello { .. }) {
+                        eprintln!(
+                            "peer {} sent a second Hello mid-connection; dropping connection",
+                            remote.to_hex()
+                        );
+                        streams.lock().unwrap().remove(&remote);
+                        return;
+                    }
                     // Phase D (G3): a HelloReject is the peer
                     // telling us why it dropped our Hello — log
                     // the reason and close, instead of forwarding

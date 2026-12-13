@@ -14,9 +14,11 @@
 //! - **Admission** checks, in order: size bound, signature,
 //!   semantic validity (`Transaction::validate`), duplicate
 //!   signed-transaction hash, duplicate (sender, nonce), sender
-//!   exists in state, nonce not stale (nonce >= the sender's
-//!   current nonce — a future nonce is admitted, it just cannot
-//!   be included until the gap fills).
+//!   exists in state (or is a validator with no account yet
+//!   submitting an unbond/complete-unbond — audit fix E-05),
+//!   nonce not stale (nonce >= the sender's current nonce — a
+//!   future nonce is admitted, it just cannot be included
+//!   until the gap fills).
 //! - **Ordering** is first-in, first-out by arrival sequence.
 //!   There is no fee market in Phase 6, so there is nothing to
 //!   order by except arrival.
@@ -66,8 +68,13 @@ pub const DEFAULT_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// only guards against absurd inputs.
 pub const MAX_TX_BYTES: usize = 16 * 1024;
 /// Maximum transactions the node takes from the pool into one
-/// block (ADR-032). Bounds block size and build time.
-pub const MAX_BLOCK_TXS: usize = 100;
+/// block (ADR-032). Bounds block size and build time. The
+/// number itself is the consensus cap in `sicash-core`
+/// (enforced by `Block::decode` and `State::apply_block`,
+/// audit fixes E-02/E-07); re-exported here so the pool's
+/// drain limit can never drift from the cap validators
+/// enforce.
+pub use sicash_core::MAX_BLOCK_TXS;
 
 /// Why a transaction was refused by the pool.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -266,7 +273,21 @@ impl Mempool {
             return Err(MempoolError::DuplicateNonce { sender, nonce });
         }
         if !state.accounts.contains_key(&sender) {
-            return Err(MempoolError::UnknownSender { sender });
+            // Unbond/complete-unbond from a validator with no
+            // account yet (audit fix E-05): a miner whose PoW
+            // rewards auto-bonded holds a validator record but
+            // may hold no account, and its unbond transactions
+            // are how the account comes to exist. The state
+            // machine admits exactly this case (nonce 0 against
+            // the missing account), so the pool does too. Every
+            // other body from an unknown sender is refused.
+            let accountless_validator_unbond = matches!(
+                stx.tx.body,
+                TxBody::Unbond { .. } | TxBody::CompleteUnbond
+            ) && state.validators.contains_key(&sender);
+            if !accountless_validator_unbond {
+                return Err(MempoolError::UnknownSender { sender });
+            }
         }
         let expected = state.nonce(&sender);
         if nonce < expected {
@@ -377,6 +398,17 @@ impl Mempool {
             // balance at build time, not on any record the
             // mempool can see — so it stays, like a transfer.
             TxBody::Bond { .. } => false,
+            // Unbond/complete-unbond (audit fix E-05): whether
+            // they apply depends on the validator record at
+            // build time (bonded stake, a pending unbond, its
+            // maturity epoch) — an unbond that cannot apply now
+            // may apply after a bond or a block reward, and a
+            // complete-unbond submitted before maturity applies
+            // when the unbond matures. Neither is provably dead
+            // from the mempool's view, so both stay, like a
+            // bond. The stale-nonce rule above still drops them
+            // once their nonce is consumed.
+            TxBody::Unbond { .. } | TxBody::CompleteUnbond => false,
             // Bridge transactions are never pruned by these
             // VCR-shaped rules (Phase 8, ADR-040): a mint or
             // release for an already-processed message fails at
@@ -521,6 +553,64 @@ mod tests {
         // "permanently invalid" from the mempool's view.
         assert_eq!(pool.prune(&state), 0);
         assert_eq!(pool.len(), 1);
+    }
+
+    #[test]
+    fn submit_accepts_unbond_from_a_miner_without_an_account() {
+        // Audit fix E-05: a miner whose PoW rewards auto-bonded
+        // holds a validator record but no account. Its unbond
+        // transaction (nonce 0) must be admitted — it is how
+        // the account comes to exist — and must survive pruning
+        // (its applicability depends on the record at build
+        // time). A transfer from the same account-less sender
+        // is still an unknown sender.
+        let (mut state, _ka, kb) = funded_state();
+        let miner = key(0xE5);
+        let miner_addr = addr_of(&miner);
+        state
+            .credit_block_reward(&miner_addr, &miner.verifying_key().to_bytes(), Amount(5_000))
+            .unwrap();
+        assert!(!state.accounts.contains_key(&miner_addr));
+        let mut pool = Mempool::with_defaults();
+        let unbond_tx = Transaction {
+            sender: miner_addr,
+            nonce: 0,
+            memo: Vec::new(),
+            body: TxBody::Unbond {
+                amount: Amount(5_000),
+            },
+        };
+        let stx = signed(unbond_tx, &miner);
+        let hash = pool.submit(stx, DEV_CHAIN_ID, &state).unwrap();
+        assert_eq!(pool.len(), 1);
+        assert!(pool.contains(&hash));
+        assert_eq!(pool.prune(&state), 0);
+        // The same sender's transfer is refused: no account.
+        let transfer = signed(transfer_tx(&miner_addr, 1, addr_of(&kb), 10), &miner);
+        assert_eq!(
+            pool.submit(transfer, DEV_CHAIN_ID, &state),
+            Err(MempoolError::UnknownSender {
+                sender: miner_addr
+            })
+        );
+        // And an unbond from a sender with neither account nor
+        // validator record is refused too.
+        let stranger = key(0x66);
+        let stranger_unbond = signed(
+            Transaction {
+                sender: addr_of(&stranger),
+                nonce: 0,
+                memo: Vec::new(),
+                body: TxBody::CompleteUnbond,
+            },
+            &stranger,
+        );
+        assert_eq!(
+            pool.submit(stranger_unbond, DEV_CHAIN_ID, &state),
+            Err(MempoolError::UnknownSender {
+                sender: addr_of(&stranger)
+            })
+        );
     }
 
     #[test]

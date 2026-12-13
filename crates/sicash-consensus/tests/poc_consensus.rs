@@ -1,0 +1,593 @@
+//! Regression tests for consensus findings C2 / C4 / C5 / C6 /
+//! C8 (see `~/workspace/sicash-audit-2026-12-12/FINDINGS.md`).
+//!
+//! These began as PoC tests whose PASS meant "the bug
+//! reproduces". They are now inverted: **PASS = the bug is
+//! fixed**. Every assertion states the safe behaviour the fix
+//! must produce (round jumps capped, wrong-height proofs
+//! rejected, transition sets keep slashable stake admissible,
+//! own votes never recast or overwritten, power sums saturate);
+//! each test fails against the pre-fix code.
+//!
+//! Helpers mirror the unit-test harness in `engine.rs`
+//! (`four_validator_state`, `build_block`, `signed_vote`) —
+//! integration tests cannot reach those private helpers.
+//! All engines here run in PoS mode (`transition_height =
+//! Some(0)`) so no RandomX verifier is initialised.
+
+use ed25519_dalek::SigningKey;
+use sicash_consensus::engine::{verify_finality_proof, FinalityProofError, MAX_ROUND_JUMP};
+use sicash_consensus::transition::{initial_validator_set, validator_set_for_height};
+use sicash_consensus::validator_set::ValidatorSet;
+use sicash_consensus::vote::SignedVote;
+use sicash_consensus::{
+    verify_double_sign_evidence, votes_conflict, DoubleSignEvidence, Engine, Proposal,
+    ProposalError, ProposalOutcome, Vote, VoteOutcome, VoteType,
+};
+use sicash_core::{
+    Address, Amount, Block, BlockHeader, Genesis, Hash, State, ValidatorRecord, DEV_CHAIN_ID,
+};
+
+const NOW: u64 = 1_800_000_000;
+
+fn key(seed: u8) -> SigningKey {
+    SigningKey::from_bytes(&[seed; 32])
+}
+
+fn addr_of(seed: u8) -> Address {
+    Address::from_pubkey(&key(seed).verifying_key().to_bytes())
+}
+
+/// Four funded, bonded validators (seeds 0x11..0x44), 100 stake
+/// each, chain already transitioned to PoS at height 0.
+fn four_validator_pos_state() -> (State, ValidatorSet, Vec<SigningKey>) {
+    let mut genesis = Genesis::empty(DEV_CHAIN_ID);
+    let mut keys = Vec::new();
+    for seed in [0x11u8, 0x22, 0x33, 0x44] {
+        let k = key(seed);
+        let pk = k.verifying_key().to_bytes();
+        genesis
+            .initial_balances
+            .insert(Address::from_pubkey(&pk), Amount(10_000));
+        keys.push(k);
+    }
+    let mut state = genesis.into_state();
+    for k in &keys {
+        let pk = k.verifying_key().to_bytes();
+        state
+            .bond(&Address::from_pubkey(&pk), &pk, Amount(100))
+            .unwrap();
+    }
+    state.transition_height = Some(0);
+    let set = ValidatorSet::from_state(&state);
+    (state, set, keys)
+}
+
+fn pubkey_of(keys: &[SigningKey], address: Address) -> [u8; 32] {
+    keys.iter()
+        .map(|k| k.verifying_key().to_bytes())
+        .find(|pk| Address::from_pubkey(pk) == address)
+        .expect("proposer must be one of the test keys")
+}
+
+fn key_of<'a>(keys: &'a [SigningKey], address: Address) -> &'a SigningKey {
+    keys.iter()
+        .find(|k| Address::from_pubkey(&k.verifying_key().to_bytes()) == address)
+        .expect("address must be one of the test keys")
+}
+
+/// Valid empty PoS block for `height` from `state` (mirrors the
+/// `build_block` helper in `engine.rs` tests).
+fn build_block(
+    state: &State,
+    height: u64,
+    proposer: Address,
+    proposer_pubkey: [u8; 32],
+    ts: u64,
+) -> Block {
+    let mut scratch = state.clone();
+    scratch.evaluate_transition_for_height(height);
+    scratch
+        .advance_to_height(height)
+        .expect("test block epoch advance must succeed");
+    let reward = scratch.block_reward_for_height(height);
+    scratch
+        .credit_block_reward(&proposer, &proposer_pubkey, Amount(reward as u128))
+        .expect("test block reward credit must succeed");
+    Block {
+        header: BlockHeader {
+            protocol_version: sicash_core::PROTOCOL_VERSION,
+            chain_id: DEV_CHAIN_ID,
+            height,
+            prev_hash: Hash::zero(),
+            tx_root: Block::compute_tx_root(&[]),
+            state_root: scratch.state_root(),
+            timestamp: ts,
+            proposer,
+            proposer_pubkey,
+            nonce: 0,
+            target: [0xFF; 32],
+        },
+        transactions: vec![],
+    }
+}
+
+fn proposal(block: Block, round: u32, proposer: Address) -> Proposal {
+    Proposal {
+        height: block.header.height,
+        round,
+        proposer,
+        block,
+        evidence: vec![],
+    }
+}
+
+fn signed_vote(
+    signing_key: &SigningKey,
+    height: u64,
+    round: u32,
+    vote_type: VoteType,
+    hash: Option<Hash>,
+) -> SignedVote {
+    let vote = Vote {
+        voter: Address::from_pubkey(&signing_key.verifying_key().to_bytes()),
+        height,
+        round,
+        vote_type,
+        block_hash: hash,
+    };
+    SignedVote::sign(DEV_CHAIN_ID, vote, signing_key)
+}
+
+fn double_sign_evidence(seed: u8, height: u64) -> DoubleSignEvidence {
+    let k = key(seed);
+    DoubleSignEvidence {
+        first: signed_vote(&k, height, 0, VoteType::Prevote, Some(Hash([0xAB; 32]))),
+        second: signed_vote(&k, height, 0, VoteType::Prevote, Some(Hash([0xCD; 32]))),
+    }
+}
+
+// ---------------------------------------------------------------------
+// C2 [High] Proposal round-jump cap. The vote path caps jumps at
+// MAX_ROUND_JUMP = 64; the proposal path must too, and
+// `advance_round` at u32::MAX must be terminal-safe (pinned by
+// the `advance_round_at_max_is_terminal_safe` unit test in
+// engine.rs, since the cap makes MAX unreachable from round 0).
+// ---------------------------------------------------------------------
+
+#[test]
+fn regression_c2_proposal_jump_beyond_vote_cap_rejected() {
+    let (state, set, keys) = four_validator_pos_state();
+    // One past the vote-path cap: a vote this far ahead is
+    // rejected WrongRound; a proposal must be too.
+    let jump_round = MAX_ROUND_JUMP + 1;
+    let attacker = set
+        .proposer_for(DEV_CHAIN_ID, 0, jump_round)
+        .expect("non-empty set has a proposer");
+    let honest = [0x11u8, 0x22, 0x33, 0x44]
+        .into_iter()
+        .map(addr_of)
+        .find(|a| *a != attacker)
+        .unwrap();
+    let mut engine = Engine::new(DEV_CHAIN_ID, honest, 0, set.clone(), Hash::zero(), None, NOW);
+    assert_eq!(engine.round(), 0);
+
+    let block = build_block(&state, 0, attacker, pubkey_of(&keys, attacker), NOW);
+    let outcome = engine.on_proposal(proposal(block, jump_round, attacker), &state);
+
+    assert_eq!(
+        outcome,
+        ProposalOutcome::Rejected(ProposalError::WrongRound {
+            expected: 0,
+            got: jump_round,
+        })
+    );
+    assert_eq!(engine.round(), 0, "engine must not jump past the cap");
+    assert!(!engine.has_proposal());
+
+    // Boundary: a jump of exactly MAX_ROUND_JUMP is allowed,
+    // exactly like the vote path.
+    let cap_proposer = set.proposer_for(DEV_CHAIN_ID, 0, MAX_ROUND_JUMP).unwrap();
+    let block = build_block(&state, 0, cap_proposer, pubkey_of(&keys, cap_proposer), NOW);
+    let outcome = engine.on_proposal(proposal(block, MAX_ROUND_JUMP, cap_proposer), &state);
+    assert_eq!(outcome, ProposalOutcome::Accepted);
+    assert_eq!(engine.round(), MAX_ROUND_JUMP);
+}
+
+#[test]
+fn regression_c2_proposal_jump_to_max_rejected_no_self_double_sign() {
+    let (state, set, keys) = four_validator_pos_state();
+    // The attacker is whoever the public roulette designates at
+    // round u32::MAX (offline search is cheap: the seed is
+    // public). The honest victim is any other validator.
+    let attacker = set
+        .proposer_for(DEV_CHAIN_ID, 0, u32::MAX)
+        .expect("non-empty set has a proposer");
+    let honest = [0x11u8, 0x22, 0x33, 0x44]
+        .into_iter()
+        .map(addr_of)
+        .find(|a| *a != attacker)
+        .unwrap();
+    let mut engine = Engine::new(DEV_CHAIN_ID, honest, 0, set, Hash::zero(), None, NOW);
+
+    // 1. Attacker proposes a valid block at round u32::MAX:
+    //    rejected by the cap, engine stays at round 0.
+    let block_a = build_block(&state, 0, attacker, pubkey_of(&keys, attacker), NOW);
+    let outcome = engine.on_proposal(proposal(block_a, u32::MAX, attacker), &state);
+    assert_eq!(
+        outcome,
+        ProposalOutcome::Rejected(ProposalError::WrongRound {
+            expected: 0,
+            got: u32::MAX,
+        })
+    );
+    assert_eq!(engine.round(), 0);
+
+    // 2. Normal round-0 flow: honest prevotes the round-0 block.
+    let proposer0 = engine.proposer_for(0).unwrap();
+    let block0 = build_block(&state, 0, proposer0, pubkey_of(&keys, proposer0), NOW);
+    let hash0 = block0.hash();
+    assert_eq!(
+        engine.on_proposal(proposal(block0, 0, proposer0), &state),
+        ProposalOutcome::Accepted
+    );
+    let vote1 = engine.take_prevote().expect("honest prevotes round 0");
+    assert_eq!(vote1.round, 0);
+    assert_eq!(vote1.block_hash, Some(hash0));
+
+    // 3. Timeout advances to round 1 (not stuck), and the
+    //    round-1 prevote is for round 1 — the two prevotes can
+    //    never conflict at the same (height, round, type).
+    engine.advance_round();
+    assert_eq!(engine.round(), 1);
+    let proposer1 = engine.proposer_for(1).unwrap();
+    let block1 = build_block(&state, 0, proposer1, pubkey_of(&keys, proposer1), NOW + 1);
+    assert_eq!(
+        engine.on_proposal(proposal(block1, 1, proposer1), &state),
+        ProposalOutcome::Accepted
+    );
+    let vote2 = engine.take_prevote().expect("honest prevotes round 1");
+    assert_eq!(vote2.round, 1);
+    assert!(
+        !votes_conflict(&vote1, &vote2),
+        "prevotes in different rounds never conflict"
+    );
+    let honest_key = key_of(&keys, honest);
+    let signed1 = SignedVote::sign(DEV_CHAIN_ID, vote1, honest_key);
+    let signed2 = SignedVote::sign(DEV_CHAIN_ID, vote2, honest_key);
+    assert!(
+        verify_double_sign_evidence(DEV_CHAIN_ID, &signed1, &signed2).is_err(),
+        "no slashable evidence can be manufactured from capped rounds"
+    );
+}
+
+// ---------------------------------------------------------------------
+// C4 [Medium-High] Finality proofs bind the block height, and
+// `adopt_finalized` verifies the proof itself.
+// ---------------------------------------------------------------------
+
+#[test]
+fn regression_c4_finality_proof_rejects_wrong_height_precommits() {
+    let (state, set, keys) = four_validator_pos_state();
+    let proposer = set.proposer_for(DEV_CHAIN_ID, 0, 0).unwrap();
+    let block = build_block(&state, 0, proposer, pubkey_of(&keys, proposer), NOW);
+    assert_eq!(block.header.height, 0);
+
+    // Quorum (3 of 4 x 100 stake) precommits — but signed at
+    // height 7, not at the block's height 0.
+    let wrong_height = 7u64;
+    let precommits: Vec<SignedVote> = keys[..3]
+        .iter()
+        .map(|k| {
+            signed_vote(
+                k,
+                wrong_height,
+                0,
+                VoteType::Precommit,
+                Some(block.hash()),
+            )
+        })
+        .collect();
+
+    let result = verify_finality_proof(DEV_CHAIN_ID, &set, &block, &precommits);
+    assert_eq!(
+        result,
+        Err(FinalityProofError::WrongHeight {
+            expected: 0,
+            got: wrong_height,
+        })
+    );
+
+    // Control: the same quorum signed at the block's height
+    // verifies.
+    let good: Vec<SignedVote> = keys[..3]
+        .iter()
+        .map(|k| signed_vote(k, 0, 0, VoteType::Precommit, Some(block.hash())))
+        .collect();
+    assert!(verify_finality_proof(DEV_CHAIN_ID, &set, &block, &good).is_ok());
+}
+
+#[test]
+fn regression_c4_adopt_finalized_rejects_empty_proof() {
+    let (state, set, keys) = four_validator_pos_state();
+    let proposer = set.proposer_for(DEV_CHAIN_ID, 0, 0).unwrap();
+    let block = build_block(&state, 0, proposer, pubkey_of(&keys, proposer), NOW);
+
+    let me = addr_of(0x11);
+    let mut engine = Engine::new(DEV_CHAIN_ID, me, 0, set, Hash::zero(), None, NOW);
+
+    // Empty proof: adoption verifies the proof itself and
+    // rejects; nothing is marked finalized.
+    let result = engine.adopt_finalized(&block, &state, vec![], &[]);
+    assert!(
+        matches!(result, Err(ProposalError::BadFinalityProof(_))),
+        "empty proof must be rejected: {result:?}"
+    );
+    assert!(engine.finalized().is_none());
+
+    // Wrong-height quorum proof: also rejected by adoption.
+    let wrong_height_proof: Vec<SignedVote> = keys[..3]
+        .iter()
+        .map(|k| signed_vote(k, 7, 0, VoteType::Precommit, Some(block.hash())))
+        .collect();
+    let result = engine.adopt_finalized(&block, &state, wrong_height_proof, &[]);
+    assert!(
+        matches!(
+            result,
+            Err(ProposalError::BadFinalityProof(
+                FinalityProofError::WrongHeight { .. }
+            ))
+        ),
+        "wrong-height proof must be rejected: {result:?}"
+    );
+    assert!(engine.finalized().is_none());
+
+    // Control: a real quorum proof at the block's height
+    // adopts cleanly.
+    let good_proof: Vec<SignedVote> = keys[..3]
+        .iter()
+        .map(|k| signed_vote(k, 0, 0, VoteType::Precommit, Some(block.hash())))
+        .collect();
+    assert!(engine
+        .adopt_finalized(&block, &state, good_proof, &[])
+        .is_ok());
+    let finalized = engine.finalized().expect("block marked finalized");
+    assert_eq!(finalized.block.hash(), block.hash());
+    assert_eq!(finalized.precommits.len(), 3);
+}
+
+// ---------------------------------------------------------------------
+// C5 [Medium] Capped/transition sets carry the unbonding map,
+// the locked-bonded set, and the real epoch; evidence
+// admissibility follows stake still locked, not capped-set
+// membership.
+// ---------------------------------------------------------------------
+
+#[test]
+fn regression_c5_transition_set_keeps_unbonding_evidence_admissible() {
+    let (mut state, _set, _keys) = four_validator_pos_state();
+    let victim = addr_of(0x22);
+
+    // Victim double-signed, then fully unbonded: 100 stake locked
+    // until epoch 2, evidence window runs to epoch 4 (ADR-027).
+    state.unbond(&victim, Amount(100)).unwrap();
+    for epoch in 1..=3u64 {
+        state.advance_epoch(epoch, epoch * 100).unwrap();
+    }
+    assert_eq!(state.current_epoch, 3);
+    let record = state.validators.get(&victim).unwrap();
+    assert_eq!(record.unbonding_stake, Amount(100), "stake still locked");
+    assert_eq!(record.unbonding_complete_epoch, Some(2));
+
+    // The capped transition set now carries the victim's
+    // unbonding entry and the real epoch, so evidence inside
+    // the ADR-027 window stays admissible.
+    let capped = validator_set_for_height(&state, 10);
+    assert!(
+        capped.unbonding.contains_key(&victim),
+        "unbonding entry must survive the transition"
+    );
+    assert_eq!(capped.epoch, 3, "capped set carries the real epoch");
+    assert!(
+        capped.evidence_admissible(&victim),
+        "evidence inside the ADR-027 window must be admissible"
+    );
+
+    // At the engine surface a proposer uses, the evidence is
+    // actionable under the capped set.
+    let evidence = double_sign_evidence(0x22, 0);
+    let me = addr_of(0x11);
+    let capped_engine = Engine::new(DEV_CHAIN_ID, me, 0, capped, Hash::zero(), None, NOW);
+    assert!(capped_engine.evidence_actionable(&evidence));
+
+    // The real epoch also closes the window on time: at epoch 5
+    // (past complete_epoch 2 + window 2) the same evidence is
+    // inadmissible under the capped set. (With the old
+    // hard-coded epoch 0 it would have stayed admissible
+    // forever.)
+    for epoch in 4..=5u64 {
+        state.advance_epoch(epoch, epoch * 100).unwrap();
+    }
+    let capped_late = validator_set_for_height(&state, 10);
+    assert_eq!(capped_late.epoch, 5);
+    assert!(
+        !capped_late.evidence_admissible(&victim),
+        "evidence window must close at the real epoch"
+    );
+}
+
+#[test]
+fn regression_c5_cap_evicted_bonded_validator_evidence_admissible() {
+    // 101 bonded validators; the smallest staker is evicted
+    // from the capped voting set but its bonded stake is still
+    // locked and slashable, so evidence against it (e.g. signed
+    // while it was still in the top-100) stays admissible.
+    let mut records: Vec<ValidatorRecord> = Vec::new();
+    for i in 0..101u32 {
+        let mut bytes = [0u8; 32];
+        bytes[..4].copy_from_slice(&i.to_be_bytes());
+        let mut record = ValidatorRecord::new(Address(bytes), [0u8; 32], 0);
+        record.bonded_stake = Amount((101 - i) as u128);
+        records.push(record);
+    }
+    let victim = records[100].address;
+    assert_eq!(records[100].bonded_stake, Amount(1));
+
+    let capped = initial_validator_set(&records, 3);
+    assert_eq!(capped.validators.len(), 100);
+    assert!(!capped.contains(&victim), "cap evicts voting membership");
+    assert!(
+        capped.bonded_locked.contains(&victim),
+        "locked bonded stake is tracked beyond the cap"
+    );
+    assert!(
+        capped.evidence_admissible(&victim),
+        "cap-evicted bonded validator remains slashable"
+    );
+    assert_eq!(capped.epoch, 3, "capped set carries the real epoch");
+}
+
+// ---------------------------------------------------------------------
+// C6 [Medium] Own-vote guard: a vote this node already signed
+// (observed via gossip after a restart, or held in the tally)
+// blocks any recast, restores the implied lock, and can never
+// be overwritten by `record_own_signed_vote`.
+// ---------------------------------------------------------------------
+
+#[test]
+fn regression_c6_own_vote_via_gossip_blocks_recast() {
+    let (state, set, keys) = four_validator_pos_state();
+    let me = addr_of(0x11);
+    let mut engine = Engine::new(DEV_CHAIN_ID, me, 0, set, Hash::zero(), None, NOW);
+
+    // A valid round-0 proposal for block B is held.
+    let proposer = engine.proposer_for(0).unwrap();
+    let block_b = build_block(&state, 0, proposer, pubkey_of(&keys, proposer), NOW);
+    let hash_b = block_b.hash();
+    assert_eq!(
+        engine.on_proposal(proposal(block_b, 0, proposer), &state),
+        ProposalOutcome::Accepted
+    );
+
+    // This node's own prevote for a DIFFERENT hash arrives via
+    // gossip (signed before a restart; the RAM flag was lost).
+    let hash_a = Hash([0xAB; 32]);
+    assert_ne!(hash_a, hash_b);
+    let own = signed_vote(&keys[0], 0, 0, VoteType::Prevote, Some(hash_a));
+    assert_eq!(engine.on_vote(own), VoteOutcome::Accepted);
+
+    // The engine must not cast a second prevote for block B.
+    assert!(
+        engine.take_prevote().is_none(),
+        "own prevote already signed this round: no recast"
+    );
+    assert!(engine.prevote_timeout().is_none());
+    let held = engine
+        .held_vote(&me, 0, 0, VoteType::Prevote)
+        .expect("own prevote held");
+    assert_eq!(held.vote.block_hash, Some(hash_a));
+}
+
+#[test]
+fn regression_c6_own_precommit_restores_lock() {
+    let (state, set, keys) = four_validator_pos_state();
+    let me = addr_of(0x11);
+    let mut engine = Engine::new(DEV_CHAIN_ID, me, 0, set, Hash::zero(), None, NOW);
+
+    let proposer = engine.proposer_for(0).unwrap();
+    let block = build_block(&state, 0, proposer, pubkey_of(&keys, proposer), NOW);
+    let hash = block.hash();
+    assert_eq!(
+        engine.on_proposal(proposal(block, 0, proposer), &state),
+        ProposalOutcome::Accepted
+    );
+
+    // Own precommit for the block arrives via gossip (the node
+    // locked on it before restarting).
+    let own = signed_vote(&keys[0], 0, 0, VoteType::Precommit, Some(hash));
+    assert_eq!(engine.on_vote(own), VoteOutcome::Accepted);
+    assert!(
+        engine.take_precommit().is_none(),
+        "own precommit already signed this round: no recast"
+    );
+
+    // Next round, with no proposal held, the restored lock
+    // makes the node prevote its locked value.
+    engine.advance_round();
+    let vote = engine.take_prevote().expect("locked prevote");
+    assert_eq!(vote.round, 1);
+    assert_eq!(vote.block_hash, Some(hash));
+}
+
+#[test]
+fn regression_c6_record_own_signed_vote_refuses_conflicting_overwrite() {
+    let (state, set, keys) = four_validator_pos_state();
+    let me = addr_of(0x11);
+    let mut engine = Engine::new(DEV_CHAIN_ID, me, 0, set, Hash::zero(), None, NOW);
+
+    let proposer = engine.proposer_for(0).unwrap();
+    let block_b = build_block(&state, 0, proposer, pubkey_of(&keys, proposer), NOW);
+    let hash_b = block_b.hash();
+    assert_eq!(
+        engine.on_proposal(proposal(block_b, 0, proposer), &state),
+        ProposalOutcome::Accepted
+    );
+    let cast = engine.take_prevote().expect("prevote cast");
+    assert_eq!(cast.block_hash, Some(hash_b));
+    let signed_b = SignedVote::sign(DEV_CHAIN_ID, cast, &keys[0]);
+    engine.record_own_signed_vote(signed_b.clone());
+    let held = engine.held_vote(&me, 0, 0, VoteType::Prevote).unwrap();
+    assert_eq!(held.vote.block_hash, Some(hash_b));
+    assert_eq!(held.signature, signed_b.signature, "placeholder repaired");
+
+    // A conflicting own signed vote for the same (height,
+    // round, type) is refused: the first vote stands.
+    let hash_a = Hash([0xAB; 32]);
+    let conflicting = signed_vote(&keys[0], 0, 0, VoteType::Prevote, Some(hash_a));
+    engine.record_own_signed_vote(conflicting);
+    let held = engine.held_vote(&me, 0, 0, VoteType::Prevote).unwrap();
+    assert_eq!(
+        held.vote.block_hash,
+        Some(hash_b),
+        "conflicting overwrite must be refused"
+    );
+
+    // A foreign voter's signed vote is refused too: this API
+    // only repairs this node's own votes.
+    let foreign = signed_vote(&keys[1], 0, 0, VoteType::Prevote, Some(hash_a));
+    let foreign_addr = addr_of(0x22);
+    engine.record_own_signed_vote(foreign);
+    assert!(
+        engine.held_vote(&foreign_addr, 0, 0, VoteType::Prevote).is_none(),
+        "foreign vote must not enter the tally through the own-vote API"
+    );
+
+    // An unverifiable own vote (tampered after signing) is
+    // refused.
+    let mut tampered = signed_b.clone();
+    tampered.vote.block_hash = Some(hash_a);
+    engine.record_own_signed_vote(tampered);
+    let held = engine.held_vote(&me, 0, 0, VoteType::Prevote).unwrap();
+    assert_eq!(held.vote.block_hash, Some(hash_b));
+}
+
+// ---------------------------------------------------------------------
+// C8 [Low] Power sums saturate instead of panicking (debug) or
+// wrapping (release).
+// ---------------------------------------------------------------------
+
+#[test]
+fn regression_c8_total_power_saturates() {
+    let big = u128::MAX / 2 + 1;
+    let mut records: Vec<ValidatorRecord> = Vec::new();
+    for i in 0..2u32 {
+        let mut bytes = [0u8; 32];
+        bytes[..4].copy_from_slice(&i.to_be_bytes());
+        let mut record = ValidatorRecord::new(Address(bytes), [0u8; 32], 0);
+        record.bonded_stake = Amount(big);
+        records.push(record);
+    }
+    let set = ValidatorSet::from_records_at(&records, 0);
+    assert_eq!(set.total_power(), u128::MAX);
+    assert!(set.proposer_for(DEV_CHAIN_ID, 0, 0).is_some());
+}

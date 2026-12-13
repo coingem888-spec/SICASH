@@ -54,6 +54,14 @@
 //!   --rpc <addr> --amount <n>` — bond stake with the node's
 //!   own key (the node key IS the validator identity) and join
 //!   the validator set at the next height boundary (ADR-051).
+//! - `sicash-node unbond --datadir <path> [--key-file <name>]
+//!   --rpc <addr> --amount <n>` — start unbonding stake: it
+//!   leaves voting power at once and matures after the
+//!   unbonding delay (audit fix E-05).
+//! - `sicash-node complete-unbond --datadir <path>
+//!   [--key-file <name>] --rpc <addr>` — complete a matured
+//!   unbond, returning the stake to the spendable balance
+//!   (audit fix E-05).
 //! - `sicash-node validator --rpc <addr> --address <hex>` —
 //!   a validator's record: bonded stake and status.
 //! - Every `--rpc <addr>` command also accepts
@@ -148,6 +156,10 @@ fn print_usage() {
          \x20       [--until-height <n>]\n\
          \x20   sicash-node bond --datadir <path> [--key-file <name>] --rpc <addr>\n\
          \x20       --amount <n>\n\
+         \x20   sicash-node unbond --datadir <path> [--key-file <name>] --rpc <addr>\n\
+         \x20       --amount <n>\n\
+         \x20   sicash-node complete-unbond --datadir <path> [--key-file <name>]\n\
+         \x20       --rpc <addr>\n\
          \x20   sicash-node validator --rpc <addr> --address <hex>\n\
          \x20   sicash-node transfer --datadir <path> [--key-file <name>] --rpc <addr>\n\
          \x20       --to <address-hex> --amount <n>\n\
@@ -325,6 +337,20 @@ fn main() -> ExitCode {
             }
         },
         Some("bond") => match cmd_bond(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("unbond") => match cmd_unbond(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("complete-unbond") => match cmd_complete_unbond(&args[1..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("error: {e}");
@@ -1109,6 +1135,63 @@ fn cmd_bond(args: &[String]) -> Result<(), CmdError> {
     })?;
     println!("bonded: {amount}");
     println!("NOTE: the validator joins the active set at the next height boundary (ADR-014); check with `sicash-node validator --address <address>`.");
+    Ok(())
+}
+
+/// `unbond`: start unbonding stake with the node's own key
+/// (audit fix E-05). The unbond transaction is signed locally
+/// and submitted through the RPC, like `bond`. The amount
+/// leaves voting power as soon as the transaction applies and
+/// matures after the unbonding delay (2 epochs, ADR-079);
+/// only one unbond may be pending at a time. Submit to a
+/// proposing node (no mempool gossip, ADR-036). A miner whose
+/// rewards auto-bonded may hold no account yet — the unbond
+/// transaction is admitted for a validator record alone and
+/// creates the account.
+fn cmd_unbond(args: &[String]) -> Result<(), CmdError> {
+    let flags = signing_flags(args, &["amount"])?;
+    let datadir = signing_datadir(&flags)?;
+    let rpc = rpc_target(&flags)?;
+    let amount = flag(&flags, "amount")
+        .ok_or_else(|| CmdError::Usage("unbond requires --amount <n>".to_string()))?;
+    let amount = amount.parse::<u128>().map_err(|_| {
+        CmdError::Usage(format!("--amount '{amount}' is not a non-negative integer"))
+    })?;
+    if amount == 0 {
+        return Err(CmdError::Usage(
+            "unbond requires --amount <n> greater than zero".to_string(),
+        ));
+    }
+    sign_and_submit(
+        &datadir,
+        signing_key_file(&flags),
+        &rpc,
+        TxBody::Unbond {
+            amount: Amount(amount),
+        },
+    )?;
+    println!("unbonding: {amount}");
+    println!("NOTE: the amount leaves voting power when the transaction applies and matures after the unbonding delay (2 epochs, ADR-079); then run `sicash-node complete-unbond`. Check with `sicash-node validator --address <address>`.");
+    Ok(())
+}
+
+/// `complete-unbond`: complete a matured unbond with the
+/// node's own key (audit fix E-05), returning the locked
+/// amount to the spendable balance. Signed locally and
+/// submitted through the RPC, like `bond`. Fails in the state
+/// machine when no unbond is pending or it has not matured
+/// yet; check maturity with `sicash-node validator`.
+fn cmd_complete_unbond(args: &[String]) -> Result<(), CmdError> {
+    let flags = signing_flags(args, &[])?;
+    let datadir = signing_datadir(&flags)?;
+    let rpc = rpc_target(&flags)?;
+    sign_and_submit(
+        &datadir,
+        signing_key_file(&flags),
+        &rpc,
+        TxBody::CompleteUnbond,
+    )?;
+    println!("unbond completed: the matured amount returns to the spendable balance when the transaction applies; check with `sicash-node account --address <address>`.");
     Ok(())
 }
 

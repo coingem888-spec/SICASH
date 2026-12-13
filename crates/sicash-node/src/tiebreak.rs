@@ -17,9 +17,12 @@
 //! propose its own block in the following rounds, so the next
 //! round has exactly one proposer and both nodes prevote the
 //! same block. The winner is frozen per height until the height
-//! finalizes; it is voided only after three consecutive
-//! stand-down rounds in which the winner's block did not arrive
-//! (e.g. its job was retired), which falls back to normal racing.
+//! finalizes; it is voided after three consecutive stand-down
+//! rounds in which the winner's block did not arrive (e.g. its
+//! job was retired), or after three consecutive rounds in which
+//! the winner's block arrived but no polka formed (C9: a
+//! present-but-unprevotable winner must not stand the loser
+//! down forever) — either void falls back to normal racing.
 //! Other candidates arriving do not keep the freeze alive: only
 //! the winner's arrival proves it is alive. A single missed
 //! round does NOT void: it is usually a delivery miss, not a
@@ -80,6 +83,24 @@ const NO_HEIGHT: u64 = u64::MAX;
 /// retired winner for 40+ rounds.)
 pub const VOID_AFTER_EMPTY_STANDDOWN_ROUNDS: u32 = 3;
 
+/// Arrived-but-no-polka rounds before the tie-break voids (C9):
+/// a winner whose block ARRIVES every round but never forms a
+/// prevote quorum is present yet unprevotable (the C9 case: a
+/// far-future-timestamp block honest nodes prevote nil). The
+/// absence void above can never fire for it — arrival resets
+/// the absent streak — so the freeze would stand the loser
+/// down forever. The freeze now also voids after this many
+/// consecutive rounds in which the winner arrived but no polka
+/// formed, consistent with the 3-round absence void
+/// (ADR-108's complement). A polka, an absent round, or a
+/// refreeze to a new winner resets the streak: only consecutive
+/// arrived-but-unprevotable rounds count. The engine's
+/// future-drift admission gate (C9) keeps such blocks from
+/// becoming candidates at all; this void is the guarantee that
+/// no frozen winner, however it got frozen, can stall a height
+/// for more than a few rounds without a polka.
+pub const VOID_AFTER_NO_POLKA_ROUNDS: u32 = 3;
+
 /// What `on_round_end` decided about the round just ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TieBreakEvent {
@@ -92,8 +113,11 @@ pub enum TieBreakEvent {
     /// A later split round re-froze the winner from the live
     /// candidate set (the winner changed).
     Refrozen { winner: Hash, candidates: usize },
-    /// The winner's block stopped arriving while this node stood
-    /// down: the tie-break is cleared, normal racing resumes.
+    /// The freeze voided — the winner's block stopped arriving
+    /// while this node stood down, or it arrived for
+    /// [`VOID_AFTER_NO_POLKA_ROUNDS`] consecutive rounds without
+    /// a polka forming (C9): the tie-break is cleared, normal
+    /// racing resumes.
     Voided { winner: Hash },
 }
 
@@ -117,6 +141,12 @@ pub struct TieBreak {
     /// only when this reaches
     /// [`VOID_AFTER_EMPTY_STANDDOWN_ROUNDS`].
     winner_absent_streak: u32,
+    /// Consecutive rounds in which the frozen winner's block
+    /// arrived but no polka formed (C9): a present-but-
+    /// unprevotable winner. The freeze voids when this reaches
+    /// [`VOID_AFTER_NO_POLKA_ROUNDS`]. Reset by a polka, by a
+    /// round the winner missed, and by a refreeze.
+    winner_no_polka_streak: u32,
 }
 
 impl TieBreak {
@@ -127,6 +157,7 @@ impl TieBreak {
             winner: None,
             stood_down_round: None,
             winner_absent_streak: 0,
+            winner_no_polka_streak: 0,
         }
     }
 
@@ -196,20 +227,26 @@ impl TieBreak {
                 .map_or(false, |s| s.contains(&winner));
             if self.stood_down_round == Some(round) && !winner_arrived {
                 self.winner_absent_streak += 1;
+                // An absent round breaks the arrived-but-no-polka
+                // streak (C9): only consecutive arrived rounds
+                // count toward that void.
+                self.winner_no_polka_streak = 0;
                 if self.winner_absent_streak >= VOID_AFTER_EMPTY_STANDDOWN_ROUNDS {
                     self.winner = None;
                     self.stood_down_round = None;
                     self.winner_absent_streak = 0;
+                    self.winner_no_polka_streak = 0;
                     return TieBreakEvent::Voided { winner };
                 }
                 return TieBreakEvent::Kept;
             }
-            // Any other round outcome resets the streak: the
-            // winner's block arrived, or this node did not stand
-            // down this round.
+            // Any other round outcome resets the absent streak:
+            // the winner's block arrived, or this node did not
+            // stand down this round.
             self.winner_absent_streak = 0;
             // A later split round re-freezes from the live set:
             // asymmetric freezes converge on the same winner.
+            // A refreeze gives the new winner fresh streaks.
             if !polka && candidates >= 2 {
                 let next = *self
                     .seen
@@ -220,11 +257,31 @@ impl TieBreak {
                     .expect("non-empty set has a minimum");
                 if next != winner {
                     self.winner = Some(next);
+                    self.winner_no_polka_streak = 0;
                     return TieBreakEvent::Refrozen {
                         winner: next,
                         candidates,
                     };
                 }
+            }
+            // C9: the winner arrived but no polka formed. One
+            // such round can be a delivery/timing miss; three
+            // consecutive ones mean the frozen winner cannot be
+            // prevoted to a quorum (present but unprevotable),
+            // so the freeze voids and racing resumes. A polka
+            // (the freeze is working) or a round the winner
+            // missed resets the streak.
+            if !polka && winner_arrived {
+                self.winner_no_polka_streak += 1;
+                if self.winner_no_polka_streak >= VOID_AFTER_NO_POLKA_ROUNDS {
+                    self.winner = None;
+                    self.stood_down_round = None;
+                    self.winner_absent_streak = 0;
+                    self.winner_no_polka_streak = 0;
+                    return TieBreakEvent::Voided { winner };
+                }
+            } else {
+                self.winner_no_polka_streak = 0;
             }
             return TieBreakEvent::Kept;
         }
@@ -260,6 +317,7 @@ impl TieBreak {
         self.winner = None;
         self.stood_down_round = None;
         self.winner_absent_streak = 0;
+        self.winner_no_polka_streak = 0;
         self.height = NO_HEIGHT;
     }
 
@@ -268,6 +326,7 @@ impl TieBreak {
         self.winner = None;
         self.stood_down_round = None;
         self.winner_absent_streak = 0;
+        self.winner_no_polka_streak = 0;
         self.height = height;
     }
 }
@@ -459,6 +518,43 @@ mod tests {
         assert_eq!(tb.on_round_end(5, 1, false), TieBreakEvent::Kept);
         assert_eq!(tb.winner_for(5), Some(h(0x11)));
         assert!(tb.stands_down(5, h(0x22)));
+    }
+
+    #[test]
+    fn void_after_three_arrived_no_polka_rounds_and_polka_resets() {
+        // C9: a winner that arrives every round but never forms
+        // a polka (present but unprevotable) voids on the third
+        // consecutive such round; a polka resets the streak.
+        let mut tb = TieBreak::new();
+        tb.note_candidate(5, 0, h(0x11));
+        tb.note_candidate(5, 0, h(0x22));
+        assert!(matches!(
+            tb.on_round_end(5, 0, false),
+            TieBreakEvent::Frozen { .. }
+        ));
+        // Two arrived-but-no-polka rounds: kept.
+        for round in 1..=2u32 {
+            tb.note_stood_down(5, round);
+            tb.note_candidate(5, round, h(0x11));
+            assert_eq!(tb.on_round_end(5, round, false), TieBreakEvent::Kept);
+        }
+        // A polka round resets the streak (the freeze works).
+        tb.note_stood_down(5, 3);
+        tb.note_candidate(5, 3, h(0x11));
+        assert_eq!(tb.on_round_end(5, 3, true), TieBreakEvent::Kept);
+        // Three fresh arrived-but-no-polka rounds void.
+        for round in 4..=6u32 {
+            tb.note_stood_down(5, round);
+            tb.note_candidate(5, round, h(0x11));
+            let ev = tb.on_round_end(5, round, false);
+            if round < 6 {
+                assert_eq!(ev, TieBreakEvent::Kept);
+            } else {
+                assert_eq!(ev, TieBreakEvent::Voided { winner: h(0x11) });
+            }
+        }
+        assert_eq!(tb.winner_for(5), None);
+        assert!(!tb.stands_down(5, h(0x22)));
     }
 
     #[test]

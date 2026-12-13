@@ -181,9 +181,12 @@ pub trait ConsensusEngine {
         validator.bonded_stake.0
     }
 
-    /// Total voting power of a validator set.
+    /// Total voting power of a validator set. Saturating (C8),
+    /// matching `ValidatorSet::total_power`.
     fn total_voting_power(&self, validators: &[Validator]) -> u128 {
-        validators.iter().map(|v| self.voting_power(v)).sum()
+        validators
+            .iter()
+            .fold(0u128, |acc, v| acc.saturating_add(self.voting_power(v)))
     }
 
     /// True when `votes_power` meets the quorum threshold for

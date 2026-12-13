@@ -11,8 +11,9 @@
 //! Keys are NEVER printed to stdout in full, and the secret seed is
 //! never logged. The seed file is written with mode 0600.
 
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 use ed25519_dalek::SigningKey;
@@ -86,32 +87,81 @@ pub fn address_from_pubkey(public_key: &[u8; 32]) -> Address {
 
 /// Write the secret seed as lowercase hex, file mode 0600.
 /// Refuses to overwrite an existing file.
+///
+/// Audit R7: the file is created atomically with mode 0600
+/// (`create_new` + `mode`), never written under the umask
+/// and chmodded afterwards — the old write-then-chmod left
+/// a window where another local user could read the seed,
+/// and a pre-planted symlink at the path would have the
+/// seed written through it (and the target chmodded).
+/// `create_new` fails on any pre-existing path, symlink
+/// included.
 pub fn write_secret_key(path: &Path, seed: &[u8; 32]) -> Result<(), KeyError> {
-    if path.exists() {
-        return Err(KeyError::Malformed(format!(
-            "refusing to overwrite existing key file {}",
-            path.display()
-        )));
-    }
-    fs::write(path, format!("{}\n", to_hex(seed)))?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                KeyError::Malformed(format!(
+                    "refusing to overwrite existing key file {}",
+                    path.display()
+                ))
+            } else {
+                KeyError::Io(e)
+            }
+        })?;
+    file.write_all(format!("{}\n", to_hex(seed)).as_bytes())?;
+    file.sync_all()?;
     Ok(())
 }
 
 /// Write the public key as lowercase hex (world-readable).
+/// Created with `create_new` for the same reason as the
+/// secret key: no overwrite, no write-through-symlink.
 pub fn write_public_key(path: &Path, public_key: &[u8; 32]) -> Result<(), KeyError> {
-    if path.exists() {
-        return Err(KeyError::Malformed(format!(
-            "refusing to overwrite existing key file {}",
-            path.display()
-        )));
-    }
-    fs::write(path, format!("{}\n", to_hex(public_key)))?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                KeyError::Malformed(format!(
+                    "refusing to overwrite existing key file {}",
+                    path.display()
+                ))
+            } else {
+                KeyError::Io(e)
+            }
+        })?;
+    file.write_all(format!("{}\n", to_hex(public_key)).as_bytes())?;
+    file.sync_all()?;
     Ok(())
 }
 
-/// Read a secret seed back from its hex file. Validates length.
+/// Read a secret seed back from its hex file. Validates
+/// length and file mode: a key file readable by group or
+/// other (mode & 0o077 != 0) is refused (audit R7) — the
+/// seed may already have been exposed, and silently using
+/// it would hide that. The operator fixes the mode (and
+/// rotates the key if exposure is plausible) explicitly.
 pub fn read_secret_key(path: &Path) -> Result<[u8; 32], KeyError> {
+    let metadata = fs::metadata(path)?;
+    if !metadata.is_file() {
+        return Err(KeyError::Malformed(format!(
+            "key file {} is not a regular file",
+            path.display()
+        )));
+    }
+    let mode = metadata.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        return Err(KeyError::Malformed(format!(
+            "key file {} has mode {mode:03o}; secret keys must be 0600 (run: chmod 600 {})",
+            path.display(),
+            path.display()
+        )));
+    }
     let text = fs::read_to_string(path)?;
     let bytes = from_hex(text.trim())
         .map_err(|e| KeyError::Malformed(format!("bad hex in {}: {e}", path.display())))?;
@@ -169,6 +219,34 @@ mod tests {
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         assert_eq!(read_secret_key(&path).unwrap(), kp.secret_seed);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn secret_key_read_refuses_loose_mode_and_write_refuses_symlink() {
+        // Audit R7: a group/other-readable key file is
+        // refused on read, and a pre-planted symlink is
+        // refused on write (the seed must never be written
+        // through it).
+        let dir = std::env::temp_dir().join(format!("sicash-test-keys-r7-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let kp = generate_keypair().unwrap();
+        let path = dir.join("node_key");
+        write_secret_key(&path, &kp.secret_seed).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let err = read_secret_key(&path).unwrap_err();
+        assert!(err.to_string().contains("0600"), "{err}");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(read_secret_key(&path).unwrap(), kp.secret_seed);
+        // Symlink at the target path: write must refuse and
+        // leave the link target untouched.
+        let target = dir.join("elsewhere");
+        fs::write(&target, "original").unwrap();
+        let link = dir.join("agent_key");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(write_secret_key(&link, &kp.secret_seed).is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "original");
         let _ = fs::remove_dir_all(&dir);
     }
 }

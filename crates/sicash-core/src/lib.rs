@@ -74,9 +74,10 @@ pub use state::{
 };
 pub use types::{
     Address, Amount, Block, BlockHeader, DisputeReason, Hash, SignatureError, SignedTransaction,
-    Transaction, TxBody, ValidationError, VcrOp, ADDRESS_DOMAIN, BLOCK_HEADER_LEN, DEV_CHAIN_ID,
-    MAX_MEMO_LEN, PROTOCOL_VERSION, PUBLIC_TESTNET_CHAIN_ID, PUBLIC_TESTNET_CHAIN_ID_2,
-    PUBLIC_TESTNET_CHAIN_ID_3, PUBLIC_TESTNET_CHAIN_ID_4, TX_SIGN_DOMAIN,
+    Transaction, TxBody, ValidationError, VcrOp, ADDRESS_DOMAIN, BLOCK_HEADER_LEN,
+    COMPLETE_UNBOND_BODY_TAG, DEV_CHAIN_ID, MAX_BLOCK_TXS, MAX_MEMO_LEN, MIN_SIGNED_TX_LEN,
+    PROTOCOL_VERSION, PUBLIC_TESTNET_CHAIN_ID, PUBLIC_TESTNET_CHAIN_ID_2, PUBLIC_TESTNET_CHAIN_ID_3,
+    PUBLIC_TESTNET_CHAIN_ID_4, TX_SIGN_DOMAIN, UNBOND_BODY_TAG,
 };
 pub use vcr::{
     known_answer_fn, swu_for_verified_claim, verify_claim, ClaimRecord, ClaimRejectReason,

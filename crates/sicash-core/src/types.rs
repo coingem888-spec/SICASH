@@ -303,13 +303,14 @@ impl Amount {
 /// adds VCR operations (ADR-019); Phase 8 adds bridge operations
 /// (ADR-040). The tag byte is part of the canonical encoding:
 /// `Transfer` is 0x00, `Vcr` is 0x01, `Bridge` is 0x02, `Bond`
-/// is 0x03 (Phase 10, ADR-051). New bodies are added as new
-/// tags, never by renumbering.
+/// is 0x03 (Phase 10, ADR-051), `Unbond` is 0x04 and
+/// `CompleteUnbond` is 0x05 (audit fix E-05). New bodies are
+/// added as new tags, never by renumbering.
 ///
-/// Every transaction — transfer, VCR, bridge, or bond — consumes
-/// the sender's nonce, so no signed transaction can be replayed
-/// (the account nonce moves on), and every transaction is signed
-/// under the chain-bound payload (ADR-008).
+/// Every transaction — transfer, VCR, bridge, bond, or unbond —
+/// consumes the sender's nonce, so no signed transaction can be
+/// replayed (the account nonce moves on), and every transaction
+/// is signed under the chain-bound payload (ADR-008).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TxBody {
     /// A value transfer.
@@ -325,11 +326,29 @@ pub enum TxBody {
     /// first bond creates the validator record; a later bond
     /// tops it up. Bonded stake counts as voting power.
     Bond { pubkey: [u8; 32], amount: Amount },
+    /// Start unbonding `amount` of the sender's bonded stake
+    /// (audit fix E-05): the amount leaves voting power at once
+    /// and matures at `current_epoch + UNBONDING_DELAY_EPOCHS`
+    /// (ADR-079). Only one pending unbond per validator at a
+    /// time. The sender is the validator (only self-unbonding
+    /// exists, like self-bonding).
+    Unbond { amount: Amount },
+    /// Complete the sender's matured unbond (audit fix E-05):
+    /// the locked amount returns to the sender's spendable
+    /// balance. Carries no fields — the amount and maturity are
+    /// read from the sender's validator record.
+    CompleteUnbond,
 }
 
 /// Bond transaction body tag (Phase 10, ADR-051). Tags 0x00
 /// (transfer), 0x01 (VCR), and 0x02 (bridge) are taken.
 pub const BOND_BODY_TAG: u8 = 0x03;
+
+/// Unbond transaction body tag (audit fix E-05).
+pub const UNBOND_BODY_TAG: u8 = 0x04;
+
+/// Complete-unbond transaction body tag (audit fix E-05).
+pub const COMPLETE_UNBOND_BODY_TAG: u8 = 0x05;
 
 impl TxBody {
     /// Canonical encoding: `tag(u8) || body`.
@@ -354,6 +373,13 @@ impl TxBody {
                 put_fixed(&mut out, pubkey);
                 put_u128(&mut out, amount.0);
             }
+            TxBody::Unbond { amount } => {
+                put_u8(&mut out, UNBOND_BODY_TAG);
+                put_u128(&mut out, amount.0);
+            }
+            TxBody::CompleteUnbond => {
+                put_u8(&mut out, COMPLETE_UNBOND_BODY_TAG);
+            }
         }
         out
     }
@@ -371,6 +397,10 @@ impl TxBody {
                 pubkey: r.fixed()?,
                 amount: Amount(r.u128()?),
             }),
+            UNBOND_BODY_TAG => Ok(TxBody::Unbond {
+                amount: Amount(r.u128()?),
+            }),
+            COMPLETE_UNBOND_BODY_TAG => Ok(TxBody::CompleteUnbond),
             _ => Err(DecodeError::InvalidValue("unknown tx body tag")),
         }
     }
@@ -646,6 +676,13 @@ impl Transaction {
                 }
                 Ok(())
             }
+            TxBody::Unbond { amount } => {
+                if amount.0 == 0 {
+                    return Err(ValidationError::ZeroAmount);
+                }
+                Ok(())
+            }
+            TxBody::CompleteUnbond => Ok(()),
         }
     }
 
@@ -985,6 +1022,21 @@ impl BlockHeader {
     }
 }
 
+/// Maximum transactions in one block (ADR-032). A consensus
+/// bound, enforced by `Block::decode` and `State::apply_block`
+/// (audit fixes E-02/E-07): the mempool's drain limit is the
+/// same number, re-exported from here so the two can never
+/// drift apart.
+pub const MAX_BLOCK_TXS: usize = 100;
+
+/// Smallest possible canonical encoding of a signed transaction:
+/// `sender(32) || nonce(8) || memo_len(4) || body_tag(1) ||
+/// signature(64) || public_key(32)` with an empty memo and the
+/// field-less `CompleteUnbond` body. `Block::decode` uses it to
+/// reject a declared transaction count that cannot fit in the
+/// remaining input BEFORE allocating for it (audit fix E-02).
+pub const MIN_SIGNED_TX_LEN: usize = 32 + 8 + 4 + 1 + 64 + 32;
+
 /// A block: header plus its signed transactions.
 ///
 /// Canonical encoding: `header || tx_count(u32 BE) || tx_1 || ...`.
@@ -1016,10 +1068,27 @@ impl Block {
     }
 
     /// Decode a canonical encoding. Rejects trailing bytes.
+    ///
+    /// The declared transaction count is checked BEFORE any
+    /// allocation (audit fix E-02): a count that cannot fit in
+    /// the remaining input at the minimum signed-transaction
+    /// size, or that exceeds [`MAX_BLOCK_TXS`], is rejected
+    /// instead of sizing a `Vec` from an attacker-chosen count.
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
         let mut r = Reader::new(bytes);
         let header = BlockHeader::decode_from(&mut r)?;
         let count = r.u32()? as usize;
+        if count > r.remaining() / MIN_SIGNED_TX_LEN {
+            return Err(DecodeError::LengthTooLarge {
+                declared: count,
+                remaining: r.remaining(),
+            });
+        }
+        if count > MAX_BLOCK_TXS {
+            return Err(DecodeError::InvalidValue(
+                "block transaction count exceeds the maximum",
+            ));
+        }
         let mut transactions = Vec::with_capacity(count);
         for _ in 0..count {
             transactions.push(SignedTransaction::decode_from(&mut r)?);

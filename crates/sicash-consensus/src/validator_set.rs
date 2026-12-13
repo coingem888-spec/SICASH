@@ -17,7 +17,7 @@
 //! node selects the same proposer; over many heights each validator
 //! proposes in proportion to its stake.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use sicash_core::{sha256_multi, Address, Hash, State, ValidatorRecord, ValidatorStatus};
 
@@ -56,6 +56,15 @@ pub struct ValidatorSet {
     /// double-sign evidence against them stays actionable while
     /// the stake is still locked (ADR-027, Q-16(a)).
     pub unbonding: BTreeMap<Address, u64>,
+    /// Every address holding bonded stake, including validators
+    /// the initial-set cap (ADR-080) evicted from `validators`.
+    /// Evidence admissibility is based on stake still locked
+    /// (bonded + unbonding), never on membership in the capped
+    /// voting set: a cap-evicted validator's bonded stake is
+    /// still slashable, so double-sign evidence against them
+    /// must stay actionable (C5). For an uncapped set this is
+    /// exactly the addresses in `validators`.
+    pub bonded_locked: BTreeSet<Address>,
 }
 
 impl ValidatorSet {
@@ -83,10 +92,17 @@ impl ValidatorSet {
                 )
             })
             .collect();
+        let bonded_locked = state
+            .validators
+            .values()
+            .filter(|r| r.status() == ValidatorStatus::Bonded)
+            .map(|r| r.address)
+            .collect();
         Self {
             validators,
             epoch: state.current_epoch,
             unbonding,
+            bonded_locked,
         }
     }
 
@@ -119,16 +135,28 @@ impl ValidatorSet {
                 )
             })
             .collect();
+        let bonded_locked = records
+            .iter()
+            .filter(|r| r.status() == ValidatorStatus::Bonded)
+            .map(|r| r.address)
+            .collect();
         Self {
             validators,
             epoch,
             unbonding,
+            bonded_locked,
         }
     }
 
-    /// Total voting power (sum of bonded stakes).
+    /// Total voting power (sum of bonded stakes). Saturating
+    /// (C8): a corrupt or adversarial stake total saturates at
+    /// `u128::MAX` instead of panicking in debug builds or
+    /// wrapping to a small total (which would corrupt the
+    /// quorum threshold) in release builds.
     pub fn total_power(&self) -> u128 {
-        self.validators.iter().map(|v| v.bonded_stake.0).sum()
+        self.validators
+            .iter()
+            .fold(0u128, |acc, v| acc.saturating_add(v.bonded_stake.0))
     }
 
     /// Voting power of one validator; zero when not in the set.
@@ -147,8 +175,11 @@ impl ValidatorSet {
 
     /// True when double-sign evidence against `address` is
     /// actionable at this set's epoch (Phase 5, ADR-027):
-    /// - the address is in the bonded set (slash bonded stake),
-    ///   or
+    /// - the address holds bonded stake (slash bonded stake) —
+    ///   based on stake still locked, NOT on membership in the
+    ///   (possibly capped) voting set, so a validator the
+    ///   initial-set cap evicted stays slashable while its stake
+    ///   is bonded (C5), or
     /// - the address holds locked unbonding stake whose maturity
     ///   epoch is within the evidence window
     ///   (`epoch <= complete_epoch +
@@ -157,11 +188,11 @@ impl ValidatorSet {
     /// - otherwise false: fully unbonded (stake returned, nothing
     ///   left to slash) or window expired.
     ///
-    /// This is a membership/window check only. It does not verify
-    /// the evidence itself — callers use it for evidence already
-    /// verified when observed.
+    /// This is a locked-stake/window check only. It does not
+    /// verify the evidence itself — callers use it for evidence
+    /// already verified when observed.
     pub fn evidence_admissible(&self, address: &Address) -> bool {
-        if self.contains(address) {
+        if self.bonded_locked.contains(address) || self.contains(address) {
             return true;
         }
         match self.unbonding.get(address) {
@@ -187,7 +218,9 @@ impl ValidatorSet {
         let target = u128::from_be_bytes(buf) % total;
         let mut cumulative: u128 = 0;
         for v in &self.validators {
-            cumulative += v.bonded_stake.0;
+            // Saturating (C8), matching `total_power`: the
+            // cumulative sum saturates instead of wrapping.
+            cumulative = cumulative.saturating_add(v.bonded_stake.0);
             if target < cumulative {
                 return Some(v.address);
             }
@@ -227,6 +260,7 @@ mod tests {
             validators: stakes.iter().map(|&(a, s)| validator(a, s)).collect(),
             epoch: 0,
             unbonding: BTreeMap::new(),
+            bonded_locked: stakes.iter().map(|&(a, _)| Address([a; 32])).collect(),
         }
     }
 
@@ -282,6 +316,7 @@ mod tests {
             validators: vec![],
             epoch: 0,
             unbonding: BTreeMap::new(),
+            bonded_locked: BTreeSet::new(),
         };
         assert_eq!(set.proposer_for(1, 0, 0), None);
         assert_eq!(set.total_power(), 0);
@@ -379,5 +414,18 @@ mod tests {
         let set = ValidatorSet::from_state(&state);
         assert!(set.unbonding.is_empty());
         assert!(!set.evidence_admissible(&keys[1].0));
+    }
+
+    #[test]
+    fn total_power_saturates_instead_of_wrapping() {
+        // C8: two stakes whose sum exceeds u128::MAX saturate
+        // the total (and proposer selection still returns a
+        // validator) instead of panicking (debug) or wrapping
+        // to a small total that would corrupt the quorum
+        // threshold (release).
+        let big = u128::MAX / 2 + 1;
+        let set = set_of(&[(0x01, big), (0x02, big)]);
+        assert_eq!(set.total_power(), u128::MAX);
+        assert!(set.proposer_for(1, 0, 0).is_some());
     }
 }

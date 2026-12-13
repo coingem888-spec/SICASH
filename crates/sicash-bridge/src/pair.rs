@@ -25,7 +25,10 @@ use std::collections::BTreeMap;
 use ed25519_dalek::SigningKey;
 use sicash_consensus::FinalizedBlock;
 use sicash_core::{
-    bridge::{FinalityProof, LightClient, LightClientError, LightPrecommit, TrackedValidatorSet},
+    bridge::{
+        FinalityProof, LightClient, LightClientError, LightPrecommit, SetUpdateAttestation,
+        TrackedValidatorSet,
+    },
     merkle_proof, verify_merkle_proof, Address, Amount, BlockError, BlockHeader, BridgeMessage,
     BridgeMessageKind, BridgeOp, Hash, MerkleProof, SignedTransaction, StateError, Transaction,
     TxBody,
@@ -1027,17 +1030,20 @@ impl BridgePair {
     /// Deliver a set update to the destination chain: teach it
     /// the source chain's validator set `new_set`, attested by
     /// `header` (the finalized source block whose state root
-    /// commits that set) and `finality` (that header's
+    /// commits that set), `finality` (that header's
     /// precommits, signed by the set the destination currently
-    /// tracks). The destination state machine verifies the proof
-    /// in-state; the update advances the tracked set to
-    /// `new_set.as_of_height`, which must equal
+    /// tracks), and `set_attestation` (the tracked set's
+    /// quorum signature over the new set's hash bound to that
+    /// header — audit fix E-09). The destination state machine
+    /// verifies both proofs in-state; the update advances the
+    /// tracked set to `new_set.as_of_height`, which must equal
     /// `header.height`.
     pub fn update_dest_tracked_set(
         &mut self,
         header: &BlockHeader,
         finality: FinalityProof,
         new_set: TrackedValidatorSet,
+        set_attestation: SetUpdateAttestation,
     ) -> Result<(), BridgeError> {
         let nonce = self.dest.state.nonce(&self.relayer);
         let tx = Transaction {
@@ -1049,6 +1055,7 @@ impl BridgePair {
                 new_set,
                 header: header.clone(),
                 finality,
+                set_attestation,
             }),
         };
         let stx = SignedTransaction::sign(self.dest.chain_id, tx, &self.relayer_key);
@@ -1064,6 +1071,7 @@ impl BridgePair {
         header: &BlockHeader,
         finality: FinalityProof,
         new_set: TrackedValidatorSet,
+        set_attestation: SetUpdateAttestation,
     ) -> Result<(), BridgeError> {
         let nonce = self.source.state.nonce(&self.relayer);
         let tx = Transaction {
@@ -1075,6 +1083,7 @@ impl BridgePair {
                 new_set,
                 header: header.clone(),
                 finality,
+                set_attestation,
             }),
         };
         let stx = SignedTransaction::sign(self.source.chain_id, tx, &self.relayer_key);
@@ -1101,7 +1110,14 @@ impl BridgePair {
                 self.source.tracked_set(),
             )
         };
-        self.update_dest_tracked_set(&header, finality, new_set)
+        // A refresh attests the unchanged set for the newer
+        // header with the source chain's current keys (audit
+        // fix E-09). After an undelivered rotation this signs
+        // with the NEW keys and the destination refuses it —
+        // correctly: the rotation update (signed by the old
+        // set) must land first.
+        let set_attestation = self.source.sign_set_attestation(&header, &new_set);
+        self.update_dest_tracked_set(&header, finality, new_set, set_attestation)
     }
 
     /// The mirror of [`BridgePair::refresh_dest_tracked_set`]:
@@ -1120,7 +1136,8 @@ impl BridgePair {
                 self.dest.tracked_set(),
             )
         };
-        self.update_source_tracked_set(&header, finality, new_set)
+        let set_attestation = self.dest.sign_set_attestation(&header, &new_set);
+        self.update_source_tracked_set(&header, finality, new_set, set_attestation)
     }
 
     /// Rotate the source chain's validator set and deliver the
@@ -1135,7 +1152,14 @@ impl BridgePair {
         let header = rotation.block.header.clone();
         let finality = finality_proof(&rotation);
         let new_set = self.source.tracked_set();
-        self.update_dest_tracked_set(&header, finality, new_set)?;
+        // The OLD set's attestation of this handover, produced
+        // by the rotation itself (audit fix E-09).
+        let set_attestation = self
+            .source
+            .last_set_attestation
+            .clone()
+            .expect("a rotation produces its set attestation");
+        self.update_dest_tracked_set(&header, finality, new_set, set_attestation)?;
         Ok(rotation)
     }
 
@@ -1151,7 +1175,12 @@ impl BridgePair {
         let header = rotation.block.header.clone();
         let finality = finality_proof(&rotation);
         let new_set = self.dest.tracked_set();
-        self.update_source_tracked_set(&header, finality, new_set)?;
+        let set_attestation = self
+            .dest
+            .last_set_attestation
+            .clone()
+            .expect("a rotation produces its set attestation");
+        self.update_source_tracked_set(&header, finality, new_set, set_attestation)?;
         Ok(rotation)
     }
 
@@ -1630,13 +1659,19 @@ mod tests {
         let genesis = p.source.finalized.first().unwrap().clone();
         // (a) A proof for a DIFFERENT header (the genesis block)
         // presented for the height-5 header: the signatures do
-        // not verify for this header.
+        // not verify for this header. (The attestation is
+        // genuine — the finality proof is what fails, and it is
+        // checked first.)
         let new_set = p.source.tracked_set();
+        let attestation = p
+            .source
+            .sign_set_attestation(&latest.block.header, &new_set);
         let err = p
             .update_dest_tracked_set(
                 &latest.block.header,
                 finality_proof(&genesis),
                 new_set.clone(),
+                attestation.clone(),
             )
             .expect_err("forged set update must fail");
         assert_eq!(
@@ -1650,7 +1685,7 @@ mod tests {
         let mut short = finality_proof(&latest);
         short.precommits.truncate(2);
         let err = p
-            .update_dest_tracked_set(&latest.block.header, short, new_set)
+            .update_dest_tracked_set(&latest.block.header, short, new_set, attestation.clone())
             .expect_err("short set update must fail");
         assert_eq!(
             err,
@@ -1658,7 +1693,39 @@ mod tests {
                 "precommit power does not reach quorum"
             ))
         );
-        // Both failures left the tracked set untouched.
+        // (c) Audit fix E-09 — the takeover: a REAL finalized
+        // header with a REAL finality proof, but the claimed
+        // new set is the attacker's own key. The attestation
+        // the source set actually signed covers the real set's
+        // hash, not the attacker's, so the update is refused:
+        // a public header installs nothing.
+        let attacker = SigningKey::from_bytes(&[0xE9; 32]);
+        let attacker_pk = attacker.verifying_key().to_bytes();
+        let attacker_set = TrackedValidatorSet::new(
+            SRC,
+            latest.block.header.height,
+            vec![sicash_core::bridge::TrackedValidator {
+                address: Address::from_pubkey(&attacker_pk),
+                public_key: attacker_pk,
+                power: 100,
+            }],
+        )
+        .expect("attacker set is well-formed");
+        let err = p
+            .update_dest_tracked_set(
+                &latest.block.header,
+                finality_proof(&latest),
+                attacker_set,
+                attestation.clone(),
+            )
+            .expect_err("takeover set update must fail");
+        assert_eq!(
+            err,
+            BridgeError::State(StateError::BridgeSetAttestationInvalid(
+                "a set attestation signature does not verify"
+            ))
+        );
+        // All failures left the tracked set untouched.
         assert_eq!(p.dest.state.bridge.tracked_sets[&SRC], before);
     }
 
@@ -1699,7 +1766,14 @@ mod tests {
         );
         assert_eq!(p.dest.state.bridge.minted_total.0, 100);
         // Deliver the set update and the same certificate mints.
-        p.update_dest_tracked_set(&header, finality, new_set)
+        // The attestation is the OLD set's handover signature,
+        // produced by the rotation (audit fix E-09).
+        let set_attestation = p
+            .source
+            .last_set_attestation
+            .clone()
+            .expect("rotation produced an attestation");
+        p.update_dest_tracked_set(&header, finality, new_set, set_attestation)
             .expect("set update");
         p.mint(&cert).expect("mint after rotation update");
         assert_eq!(p.dest.state.bridge.minted_total.0, 300);

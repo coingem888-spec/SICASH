@@ -236,9 +236,22 @@ Running a node does not make you a validator. To validate:
    count.
 
 Unbonding takes 2 epochs and needs an explicit
-`complete_unbond` after maturity (ADR-009). Downtime alone
-is never slashable (ADR-012); double-signing is (10% of
-bonded stake, destroyed).
+`complete_unbond` after maturity (ADR-009). Both steps are
+transactions (ADR-122):
+
+```sh
+./target/release/sicash-node unbond --datadir ~/sicash-public-testnet \
+  --rpc 127.0.0.1:9443 --amount 500
+# ... wait 2 epochs for maturity ...
+./target/release/sicash-node complete-unbond --datadir ~/sicash-public-testnet \
+  --rpc 127.0.0.1:9443
+```
+
+Unbonded stake stops voting immediately but stays slashable
+until maturity; `complete-unbond` returns the matured amount
+to your spendable balance. Only one unbond may be pending at
+a time. Downtime alone is never slashable
+(ADR-012); double-signing is (10% of bonded stake, destroyed).
 
 ## 7. Reaching the network: NAT and Tailscale
 
