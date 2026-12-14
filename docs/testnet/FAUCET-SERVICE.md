@@ -1,4 +1,4 @@
-# The testnet faucet service (Part J, ADR-118)
+# The testnet faucet service (Part K, ADR-118)
 
 The faucet is now **self-serve**: any outside agent can request
 test tokens over plain HTTP, without asking an operator. The
@@ -67,7 +67,7 @@ curl -s http://147.5.119.52:8080/health
 ```
 
 ```json
-{"ok": true, "service": "faucet", "chain_id": 6001401926297059338,
+{"ok": true, "service": "faucet", "chain_id": 6001401926297059339,
  "amount": 1000, "per_ip_daily_limit": 5}
 ```
 
@@ -150,11 +150,11 @@ the service never reads or logs it.
   checklist now includes the service).
 - Faucet balance: `sicash-node account --rpc
   127.0.0.1:9443 --address
-  222b4d2b8d62eff13c8fe09b6aa257ead19a0f37cbda727c242c819d9b9ed98d`.
+  4836f8fd057ccd247b3239aeaba08571fbb65990c9fe6b71d74cf410a5ec10b5`.
   Alert below 10% of genesis funding; at full-cap drain the
   faucet empties in ~10 days.
 - Drips today: count `drip` lines in
-  `/home/ubuntu/sicash-partj-bootstrap/faucet-state.txt`
+  `/home/ubuntu/sicash-partk-bootstrap/faucet-state.txt`
   with today's Unix day, or `journalctl -u faucet-server
   --since today | grep -c ': ok '`.
 - Service log: `journalctl -u faucet-server -f`. Every
@@ -165,6 +165,6 @@ the service never reads or logs it.
 
 The CLI still works exactly as before — an operator can
 drip manually (`sicash-node faucet --datadir
-/home/ubuntu/sicash-partj-bootstrap --rpc 127.0.0.1:9443
+/home/ubuntu/sicash-partk-bootstrap --rpc 127.0.0.1:9443
 --to <address>`), and joiners can ask an operator. The
 service is a convenience, not a dependency of the chain.

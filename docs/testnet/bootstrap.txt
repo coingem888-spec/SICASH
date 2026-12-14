@@ -7,14 +7,16 @@
 # it remembers them in `peers.txt` and keeps working after the
 # bootstrap sources disappear.
 #
-# Current chain (fresh launch 2026-12-07, Part J, mining live):
-#   chain id 6001401926297059338 (suffix 0x0A)
+# Current chain (fresh launch 2026-12-14, Part K, mining live):
+#   chain id 6001401926297059339 (suffix 0x0B)
 #   bootstrap node sicash-bootstrap (Oracle Toronto)
-#   node id 557b188a77c53edc969162c977041b2c3b5a2fbfad67d3b56f01647689dfe27a
+#   node id dbb0ec52fbafe59b6407422a8c982041c17bca512876c466b94c1523b467e7f6
 #   genesis: docs/testnet/genesis.txt (the real launch genesis —
 #   the genesis-launch-*.txt files are launch records, NOT genesis files)
 #
-# History: launched 2026-12-06 on chain id 6001401926297059337 —
+# History: launched 2026-12-07 on chain id 6001401926297059338 —
+# that chain is ABANDONED (final height 10641, superseded by the Part K fresh launch for ADR-122 + ADR-123, not by a failure); do not use it.
+# Launched 2026-12-06 on chain id 6001401926297059337 —
 # that chain is ABANDONED (final height 1282, superseded by the Part J fresh launch for the ADR-111–116 fixes, not by a failure); do not use it.
 # Launched 2026-12-04 on chain id 6001401926297059336 —
 # that chain is ABANDONED (final height 2928, superseded by the Part I fresh launch for the ADR-110 re-dial fix, not by a failure); do not use it.

@@ -1,6 +1,6 @@
 # SICASH local block explorer (ADR-121)
 
-A read-only web explorer for the Part J public testnet: chain
+A read-only web explorer for the Part K public testnet: chain
 status, recent blocks, block / transaction / account detail,
 and search — in the browser, in Vietnamese, with no build
 step and no dependencies (Python standard library only).
@@ -18,7 +18,7 @@ browser ──HTTP──> explorer-server.py (127.0.0.1:8081)
                               RPC 127.0.0.1:9450, P2P 127.0.0.1:9337)
                       │  syncs from the bootstrap peer
                       ▼
-                  Part J chain (chain id 6001401926297059338)
+                  Part K chain (chain id 6001401926297059339)
 ```
 
 - The **query node** is a normal `sicash-node` built from the
@@ -54,7 +54,7 @@ From scratch (any machine with the repo):
 ```sh
 cargo build --release --offline --bin sicash-node
 ./target/release/sicash-node init --datadir <dir> \
-    --chain-id 6001401926297059338 \
+    --chain-id 6001401926297059339 \
     --genesis docs/testnet/genesis.txt
 # in <dir>/config.toml set:
 #   listen_addr = "127.0.0.1:9337"

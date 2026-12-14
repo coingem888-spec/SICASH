@@ -63,7 +63,7 @@ def make_rpc_handler(state):
         def _dispatch(self, method, params):
             if method == "health":
                 return {"ok": True, "result": {
-                    "chain_id": 6001401926297059338,
+                    "chain_id": 6001401926297059339,
                     "height": TIP_HEIGHT,
                     "state_root": "d" * 64,
                     "epoch": 4, "peers": 3, "mempool_txs": 0,
@@ -73,7 +73,7 @@ def make_rpc_handler(state):
                 }}
             if method == "node_status":
                 return {"ok": True, "result": {
-                    "chain_id": 6001401926297059338,
+                    "chain_id": 6001401926297059339,
                     "height": TIP_HEIGHT,
                     "state_root": "d" * 64,
                     "epoch": 4, "bonded_stake_total": "40430",
@@ -182,7 +182,7 @@ class ExplorerTestCase(unittest.TestCase):
     def test_status_merges_health_and_node_status(self):
         code, body = self.get("/api/status")
         self.assertEqual(code, 200)
-        self.assertEqual(body["chain_id"], 6001401926297059338)
+        self.assertEqual(body["chain_id"], 6001401926297059339)
         self.assertEqual(body["height"], TIP_HEIGHT)
         self.assertEqual(body["state_root"], "d" * 64)
         self.assertEqual(body["peers"], 3)

@@ -57,14 +57,14 @@ import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-# Part J chain id (docs/testnet/bootstrap.txt).
-DEFAULT_CHAIN_ID = 6001401926297059338
-# Faucet address funded in the Part J genesis
+# Part K chain id (docs/testnet/bootstrap.txt).
+DEFAULT_CHAIN_ID = 6001401926297059339
+# Faucet address funded in the Part K genesis
 # (docs/testnet/genesis.txt:9). Default is a placeholder that
 # MUST be overridden at deploy time; the service refuses to
 # start without a real faucet address.
 DEFAULT_FAUCET_ADDRESS = (
-    "222b4d2b8d62eff13c8fe09b6aa257ead19a0f37cbda727c242c819d9b9ed98d"
+    "4836f8fd057ccd247b3239aeaba08571fbb65990c9fe6b71d74cf410a5ec10b5"
 )
 DEFAULT_AMOUNT = 1000
 DEFAULT_IP_LIMIT = 5

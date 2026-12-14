@@ -1,0 +1,410 @@
+# SICASH public testnet launch record — FRESH LAUNCH, 2026-12-14 (Part K, ADR-122 + ADR-123 binary, MINING LIVE).
+# This is a NEW chain, not an update of the 2026-12-07 Part J chain. The
+# 2026-12-07 Part J chain (chain id 6001401926297059338, final height
+# 10641, state root 73549c03586e781d783cb5552865c17d80507bb5f89c9a90edb557b3b758eaab
+# per the bootstrap status.json at service stop)
+# is ABANDONED — superseded by this fresh launch to ship ADR-122 (the
+# external-audit fix batch: 13 PoC-confirmed findings incl. E-03
+# self-transfer mint) and ADR-123 (the orphaned-lock liveness fix for
+# the live Part J wedge at height 9413), NOT by a failure. Part J was
+# healthy at handover (all four nodes at height 10637, same root
+# 82843aef…, peers 4/4/4/5, bonded 57285 = 4100 + 5x10637 EXACT — the
+# 4100 base includes validator #5, the external audit agent's 1,000
+# bond of 2026-12-12). No state, token, or validator carries over.
+# Part J host datadir archived to /home/ubuntu/sicash-partj-archive/
+# (all 14 entries, verified after the move); VM datadir
+# ~/workspace/sicash-vm-join-partj, demo datadir
+# ~/workspace/sicash-agent-demo-partj, outsider datadir
+# ~/workspace/self-serve-audit/outsider-datadir, and explorer datadir
+# ~/workspace/sicash-explorer-node-partj-archive left in place; the
+# Part J VM/demo/outsider logs were preserved BEFORE the processes
+# were killed: docs/vote-split-investigation-part-f/evidence/
+# vm-node-2026-12-14-1222-pre-partk.log,
+# demo-node-2026-12-14-1222-pre-partk.log,
+# outsider-node-2026-12-14-1222-pre-partk.log. The Part J binaries are
+# kept at /home/ubuntu/sicash-node-partj (launch build, SHA 941ef861…)
+# and /home/ubuntu/sicash-node-partj-adr118 (the ADR-118 build actually
+# deployed on the host since 2026-12-08, SHA 5cd50a05…), and
+# ~/workspace/sicash-partj-binary/. Do NOT delete any of them.
+#
+# Launch decisions (Boss, 2026-12-14 19:20 +07, tapped "Launch Part K"):
+# fresh launch on the ADR-122 + ADR-123 binary with a new chain id
+# 6001401926297059339 (suffix 0x0B), same host 147.5.119.52, mining
+# ENABLED from genesis with PROTOCOL params (S=100,000, H=43,200,
+# epoch 1,440, pool 14,384/day, halving 730, burn 500, min bond 1,000,
+# cap 100 — unchanged from Part J). ADR-122 (commit e46796f) fixed 13
+# PoC-confirmed findings from the 2026-12-12 external audit (worst:
+# E-03 self-transfer mint, CRITICAL, never exploited on Part J) plus a
+# cheap B-list; it changes wire/state semantics (Unbond txs 0x04/0x05,
+# protocol-version rejection) so it cannot ship in place. ADR-123
+# (commit 75fa2cb) fixes the orphaned-lock wedge that froze Part J at
+# height 9413 on 2026-12-13 (tie-break winner reached unanimous
+# precommit quorum every round 47→1411 but never finalized; recovered
+# by coordinated restart; no fork). Both were verified before the
+# launch decision: ADR-122 full suite 706 passed / 0 failed; ADR-123
+# consensus 101/101 + sims 20/20, with regression tests that reproduce
+# the wedge mechanism on pre-fix code. Nothing is verified live yet:
+# the first Part K heights ARE the verification — in particular
+# whether a tie-break split + freeze (the 9413 trigger shape) now
+# finalizes without a wedge, and whether the ADR-122 fixes hold under
+# live traffic. Honest expectation for Part K: same chain speed as
+# Part J, with the audit findings closed and the wedge class fixed.
+#
+# Binary: commit 41e9876 (ADR-122 e46796f + ADR-123 75fa2cb + chain-id
+# constant 0x0B; the chain-id constant is test/genesis-only and does
+# not change node behavior), release build.
+# Binary SHA256: fcbc4ed15d6210d923b0bf1539870c6ba27377077257abd90d758d5f87311008
+# (verified identical on the durable copy
+# ~/workspace/sicash-partk-binary/sicash-node, the staged host copy
+# /home/ubuntu/sicash-node-partk, the deployed host binary
+# /home/ubuntu/sicash-node, the outsider clone build, and the explorer
+# query-node copy — the build is reproducible across paths).
+# Test evidence at 41e9876: sicash-core 271 lib + 23 integration
+# passed (one load flake in modules tests on the first run, passing
+# standalone and on re-run; unrelated to the chain-id change).
+# ADR-122/123 suites were verified at their own commits (706 and
+# 101+20/20 — see DECISIONS.md). Python suites after the Part K doc
+# updates: 43 passed (faucet + explorer).
+#
+# Genesis (built from the scratch-init keys in the Part J format,
+# chain id 6001401926297059339 — see DEVIATION 3 below):
+#   chain_id = 6001401926297059339
+#   fund eccd88d67e480711e31c38386b5568edbc6c5701d707d0a927e91894c4c93fb1 1000000
+#   validator f4bfa18b36ab5d4b45d8928416fbb387cfc9a592dd7175366a7baa48a4671594 100
+#   fund 4836f8fd057ccd247b3239aeaba08571fbb65990c9fe6b71d74cf410a5ec10b5 1000000
+# Params UNCHANGED from Part J: epoch 1,440 blocks, pool 14,384/day,
+# halving 730 epochs, burn 500/solution, H=43,200 / S=100,000, min bond
+# 1,000, cap 100.
+# Genesis file SHA256: 269e810ace94b8cab26cd1a8dac8ad3d1334f1ee95c411786e9848735d28a4af
+# (identical durable copy ~/workspace/sicash-partk-genesis.txt,
+# ~/workspace/sicash-partk-binary/partk-genesis.txt, host copy
+# /home/ubuntu/sicash-partk-genesis.txt, and deployed datadir
+# genesis.txt).
+# Genesis block (height 0): hash 8c2df8b99bf720f3c93b2cf5356131663aae2e9b394813137ddd2aabdc6a1be3,
+# header state_root 935ad2e9c35e73943efea04265e3d4c3c15cccca7738c6c36aa24177939998b1,
+# post-genesis state root a62f833226aa2d07a1b34402c884d3c679f0b63aaa545720440a8772072601e1
+# (health at height 0), bonded 100. (Confirmed in the VM, demo, and
+# outsider logs: finalized height=0 with exactly this hash/root.)
+#
+# Bootstrap (host 147.5.119.52, systemd service sicash-node):
+#   node id: dbb0ec52fbafe59b6407422a8c982041c17bca512876c466b94c1523b467e7f6
+#   address: eccd88d67e480711e31c38386b5568edbc6c5701d707d0a927e91894c4c93fb1
+#   validator pubkey: f4bfa18b36ab5d4b45d8928416fbb387cfc9a592dd7175366a7baa48a4671594 (stake 100)
+#   faucet: 4836f8fd057ccd247b3239aeaba08571fbb65990c9fe6b71d74cf410a5ec10b5 (balance 1,000,000, nonce 0)
+#   P2P 0.0.0.0:9333, RPC 127.0.0.1:9443 (loopback-only).
+#   Datadir: /home/ubuntu/sicash-partk-bootstrap.
+#   Config: chain_id = 6001401926297059339, listen_addr = "0.0.0.0:9333",
+#   rpc_addr = "127.0.0.1:9443", advertise_addr = "147.5.119.52:9333".
+#   Service started 2026-12-14 12:27:19 UTC (19:27:19 +07), PID 197742.
+#   ExecStart=/home/ubuntu/sicash-node run --datadir /home/ubuntu/sicash-partk-bootstrap
+#   — NO --agent; no agent.log in datadir.
+#   Solo-mining gate: height 102, bonded 610 = 100 + 5x102 EXACT,
+#   healthy: true. Block 1 took ~4 minutes (genesis difficulty on a
+#   1-OCPU host at 71% CPU steal); rounds cycled nil-votes meanwhile,
+#   no errors. Chain-id enforcement visible immediately: Part J-chain
+#   Hellos from 87.81.x.x peers rejected ("unsupported chain id
+#   6001401926297059338 (this node is on chain 6001401926297059339)").
+#
+# Faucet service (ADR-118, systemd faucet-server on the host):
+# repointed to Part K (--datadir /home/ubuntu/sicash-partk-bootstrap,
+# --faucet-address 4836f8fd…, --chain-id 6001401926297059339) and
+# restarted; GET http://147.5.119.52:8080/health answers
+# {"ok": true, "chain_id": 6001401926297059339, "amount": 1000,
+# "per_ip_daily_limit": 5} from outside. The Part J per-IP count file
+# was preserved as /home/ubuntu/faucet-ip-counts.partj.json; Part K
+# starts with a fresh count file. Faucet after 3 drips: balance
+# 997,000, nonce 3.
+#
+# VM node (this machine, fresh datadir ~/workspace/sicash-vm-join-partk):
+#   node id: 1a5441e5e9a7e3f24479ddbabe6548a7e26e2053ff8b89a9f5055d5af5e317fa
+#   address: 21bc9ea9cec868b12a70e26830ee5e165466ae5343d1239d57115b31cba52fcd
+#   validator pubkey: b6f3c5ecdeb2156b5beff2be02f22748f8f3566f5fb52e16c1f16ed4487d839f
+#   listen 127.0.0.1:9334, RPC 127.0.0.1:9444, bootstrap via tunnel 127.0.0.1:19333.
+#   Mining ON (no --no-mine, no --agent). Process pid 6139, log /tmp/vm-join-partk.log.
+#   Synced from height 0 (genesis root match); empty-proof rejections: 0.
+# Tunnels (same host ports as Part J, keepalives
+# ServerAliveInterval=15 + ServerAliveCountMax=3): P2P 19333 -> host 9333,
+# RPC 19443 -> host 9443; both already LISTENing from Part J, no rebuild
+# needed.
+#
+# Faucet drip (VM, host CLI): 1,000 TEST to the VM address, tx
+# f1ce019900ff775aaf1c52ca6d80230968cfb81c2b5daca2a876a100edac4925.
+# Settled in ~10 s — account exists, balance 1,000.
+# VM bond: tx fb8e181e312e4b97fb7139580f98fcadfd46215e421215021556dbf836d50f0e,
+# 1,000 bonded, finalized block 136. VM validator: bonded (1,035 at
+# settlement = 1,000 + 7 mined blocks); VM account balance 0, nonce 1.
+#
+# Demo node (third node, fresh datadir ~/workspace/sicash-agent-demo-partk):
+#   node id: af9a84dff95feef54854f15b6cc98a1e81b9d73a54f4657066fbf04f2886e057
+#   address: f7fac9f99ac2b8b19b444f869cd11c18e8e0c3275f37fc38bba7dcd8e8ae16d1
+#   validator pubkey: 579b87d3ac33e98df15237fa6b1be62744436376a9ec067255bbfec5af53ddb5
+#   listen 127.0.0.1:9335, RPC 127.0.0.1:9445, bootstrap via tunnel 127.0.0.1:19333.
+#   Mining ON (no --no-mine, no --agent). Process pid 6292, log /tmp/demo-partk.log.
+#   Synced from height 0 (genesis root match); empty-proof rejections: 0.
+# Faucet drip (demo, host CLI): 1,000 TEST, tx
+# cdc6136fea82010dbe61e5cc932c510d74cb36cdad557163b380a5e7aac2e63f.
+# Demo bond: tx b988f8a6c340c666aa352a334b59442b6a1dafcf6c04dc4dcb4c10d4f3d06f93,
+# 1,000 bonded, finalized block 158.
+# 3-node gate (height 162): all three height 162, root
+# 99ce60940be162a6a3c3c6219910ca4860cdbf7b45de623eb74d1c5e530b97de,
+# peers 2/2/2 (full mesh), bonded 2910 = 2100 + 5x162 EXACT.
+#
+# ADR-122/123 live feature checks (all recorded, small amounts):
+# a. E-03 self-transfer (bootstrap address, host CLI): balance BEFORE
+#    999,900 (1,000,000 genesis fund − 100 genesis bond), nonce 0.
+#    Transfer 100 to itself, tx
+#    634c7fd3d435117fd2edd9bb6c807d088f6045aebde864a08e24d1e5b7c81b6a,
+#    finalized block 170. Balance AFTER 999,900, nonce 1 — exact
+#    conservation, no mint (pre-fix E-03 would have left 1,000,000).
+# b. Tx lookup (ADR-120): `tx fb8e181e…` → finalized, block 136,
+#    block_hash 2bbf51e6…, kind bond, amount 1000. `block --height 170`
+#    lists tx 634c7fd3… (tx_count 1); `block --height 136` lists the
+#    VM bond tx. Drip tx lookup also verified (transfer, sender =
+#    faucet address, amount 1000).
+# c. Unbond (demo): `unbond --amount 100`, tx
+#    c87d4d92c86e947db84ef27aa00d508cedb684ef0b190d610b4dcbf6fc2af651,
+#    finalized block 174. Validator after: bonded_stake 940 (was
+#    1,035), unbonding_stake 100, unbonding_complete_epoch 2 — voting
+#    power reduced immediately, stake still slashable. Early
+#    `complete-unbond` (tx
+#    8f7881bfa2914287ee59c507f161251ef9cd6d65b74da6f8e1be4191a5129f88)
+#    was accepted into the demo mempool but NEVER applied: the demo's
+#    own next proposed block (177) has tx_count 0, and through height
+#    197 the state is unchanged (unbonding 100, balance 0, nonce 2).
+#    Rejection semantics, recorded precisely for audit round 2:
+#    mempool admission does not pre-check maturity; block building /
+#    apply validation excludes the immature complete-unbond. The tx
+#    remains pending and becomes includable at epoch 2.
+# d. ADR-123 live signal: one tie-break freeze already occurred
+#    (height 168, round 1, winner e341..3160, 2 candidates — demo
+#    log) and the height finalized normally with no wedge and no
+#    restart. One freeze is not proof the class is dead, but it is
+#    the exact 9413 trigger shape passing clean.
+#
+# Outsider node (validator #4, fresh datadir
+# ~/workspace/self-serve-audit/outsider-datadir-partk):
+#   node id: b0dea96ac05de44bae4fbaddfdf126ee22d5d708e040e26e2d83e9867fa3b0f8
+#   address: dc83022bedf53e927bbd460509c1126140f3ed88b19fe7812b0e598562351bf7
+#   validator pubkey: 3c1f233552f4954f34fe156dd3cae4886a928970e642d570d73677f2c71f7990
+#   listen 127.0.0.1:9336, RPC 127.0.0.1:9446, bootstrap via tunnel 127.0.0.1:19333.
+#   Mining ON. Process pid 7666, log ~/workspace/self-serve-audit/outsider-node-partk.log.
+#   Binary: ~/workspace/self-serve-audit/outsider-clone/target/release/sicash-node,
+#   built from the local repo at 41e9876, SHA fcbc4ed1… (identical to
+#   the Part K binary). NOTE: the public-clone rebuild of the outsider
+#   binary happens after the operator pushes 41e9876 to GitHub; until
+#   then this node proves the join flow, not the public-clone path.
+#   Synced from height 0 (genesis root match); empty-proof rejections: 0.
+# Faucet drip (outsider, PUBLIC HTTP endpoint): POST
+# http://147.5.119.52:8080/drip → tx
+# d9feda31b71b024ec0c38ae9a32ddd9c7ff61e88861d1f57430f95caf196a1d6,
+# 1,000 TEST, settled ~60 s. The public self-serve path works live.
+# Outsider bond: tx b5f911a8ff2671a96fab1017b734d30119f07e39bb637832e6ad6d092176ee2c,
+# 1,000 bonded, finalized block 213.
+# 4-node gate (height 214): all four height 214, root
+# cd24a265552064a56cbb433e66353064fd36c6f4390c9dc464fddd0679401ce3,
+# healthy: true. Bonded 4070 = 3000 + 5x214 EXACT (base 3000, not
+# 3100, because the demo's 100 unbond from check (c) has left voting
+# power: 100 genesis + 1000 VM + 900 demo-bonded + 1000 outsider).
+# Per-validator at 214: bootstrap 950 = 100 + 170x5; VM 1,140 =
+# 1,000 + 28x5; demo 965 = 900 + 13x5 (100 unbonding); outsider
+# 1,015 = 1,000 + 3x5; 170+28+13+3 = 214.
+#
+# Explorer (ADR-121): query node rebuilt at 41e9876 (SHA fcbc4ed1…),
+# fresh datadir ~/workspace/sicash-explorer-node (Part J datadir
+# archived to ~/workspace/sicash-explorer-node-partj-archive, 14
+# entries), --no-mine, RPC 127.0.0.1:9450, P2P 127.0.0.1:9337, node id
+# 90d8e82150c428821cadb334490337c7b278d0859b9f83e68358dc180160dc53.
+# Started via start.sh. Gates: /api/status height 217 == bootstrap
+# tip, same root 038794f4…; /api/tx/fb8e181e… → finalized block 136;
+# /api/account/21bc9ea9… → balance 0, nonce 1, bonded 1145.
+#
+# Verification evidence (launch sweep, height 219):
+#   All five nodes (bootstrap, VM, demo, outsider, query) height 219,
+#   root ce7d2e53f8d6f3a0339b55957e2167558e4fb89509043671109c49057598a6d0,
+#   healthy: true, peers 4/3/3/2/4. Bonded 4095 = 3000 + 5x219 EXACT.
+#   `own proposal rejected`: VM 2, demo 1, outsider 0, query 0 —
+#   single benign propose-races, each followed by finalization.
+#   `bad hello`: 0 in all four VM-side logs. `precommit power 0`: 0
+#   everywhere (ADR-109 holds).
+#
+# DEVIATIONS (all accepted, with justification):
+# 1. Binary staged first: direct write to /home/ubuntu/sicash-node
+#    while Part J was running would fail with ETXTBSY. Staged to
+#    /home/ubuntu/sicash-node-partk, SHA verified, then copied to the
+#    deployed path after the service stopped — same pattern as Parts
+#    I/J. End state is exactly as tasked.
+# 2. Systemd unit edited: ExecStart datadir changed from
+#    sicash-partj-bootstrap to sicash-partk-bootstrap; the faucet unit
+#    repointed (datadir, faucet address, chain id). No other unit
+#    change (still no --agent, Restart=always untouched, RPC stays
+#    loopback).
+# 3. Genesis construction: `init` without `--genesis` writes no
+#    genesis.txt, so the genesis was built from the init-generated
+#    keys in the Part J format and validated by a scratch
+#    `init --chain-id 6001401926297059339 --genesis` (accepted,
+#    "1 validators", params epoch 1440, pool 14384, halving 730,
+#    burn 500, H=43200 / S=100000, min bond 1000, cap 100), then
+#    installed into the scratch-init datadir — which is the deployed
+#    datadir, so the validator key matches the genesis. The validate
+#    datadir was deleted. The genesis.txt in the datadir IS the real
+#    genesis; its SHA is above. Live proof the key matches: the
+#    bootstrap mines solo and finalizes, and all three joiners synced
+#    from height 0 with the genesis root.
+# 4. Cosmetic: init prints `(public testnet: 6001401926297059333)` — a
+#    stale constant label in the binary (same as Part J). The actual
+#    chain id is ...9339 everywhere it matters.
+# 5. Part J final height: coordinator snapshot 10637, service
+#    status.json 10641 at stop — the chain advanced 4 blocks between
+#    the snapshot and the stop. Expected; 10641 is the final height.
+# 6. Bonded-formula base: the launch brief's 4-node gate expected
+#    3100 + 5xheight; the step-10 unbond check (demo unbonded 100
+#    before the outsider bonded) makes the exact figure
+#    3000 + 5xheight. Verified per-validator; not a discrepancy.
+# 7. Outsider binary built from the local repo at 41e9876, not from a
+#    public clone — the public-clone rebuild waits for the GitHub
+#    push of the launch commit (operator step). The public faucet
+#    HTTP path WAS used for the outsider drip.
+#
+# Incidents / notes:
+# 1. The Part J chain wedged at height 9413 on 2026-12-13 (orphaned
+#    lock, ADR-123) and was recovered by coordinated restart; Part K
+#    is the first chain carrying the fix. The height-168 freeze above
+#    is the first live pass of that trigger shape.
+# 2. Watchdog + explorer upkeep: DISABLED before this deploy (step 0)
+#    so they could not restore Part J mid-launch; repointed to Part K
+#    and re-enabled after verification (see below).
+# 3. The Part J validator #5 (external audit agent, node 1d7a..67) was
+#    still running Part J at the swap — its Hellos/votes were
+#    rejected by chain id. It rejoins Part K only by its operator's
+#    choice via the public join path (fresh bond; no carry-over).
+#
+# Watchdog: repointed to Part K (cron sicash-partd-watchdog, retitled
+# "SICASH Part K chain watchdog", body pins Part K binary + SHA
+# fcbc4ed1… + chain ...9339, logs /tmp/vm-join-partk.log,
+# /tmp/demo-partk.log, outsider log
+# ~/workspace/self-serve-audit/outsider-node-partk.log, datadirs
+# *-partk, bonded formula 3000 + 5xheight (3100 once the demo's
+# unbond completes or re-bonds — recompute from per-validator
+# stakes), stall signal = bootstrap seconds_since_last_block, plus
+# the standing rules: any empty-proof rejection on Part K means STOP
+# and report; the ADR-123 orphaned-lock signature (tie-break freeze +
+# unanimous quorum + no finalize) must NOT recur on Part K — if it
+# does, preserve logs and report immediately as an ADR-123 failure;
+# a vote-split wedge is NOT fixed by restarting; expected peers: mesh
+# (2-3 each), floor 1 each; `bad hello` should stay ~0 (ADR-114).
+# Explorer upkeep repointed (Part K binary for the health CLI).
+#
+# Files:
+# - VM log: /tmp/vm-join-partk.log (pid 6139)
+# - Demo log: /tmp/demo-partk.log (pid 6292)
+# - Outsider log: ~/workspace/self-serve-audit/outsider-node-partk.log (pid 7666)
+# - Part K binary + genesis: ~/workspace/sicash-partk-binary/ (sicash-node, partk-genesis.txt)
+# - Genesis durable copy: ~/workspace/sicash-partk-genesis.txt
+# - Host Part K binary: /home/ubuntu/sicash-node (staged copy /home/ubuntu/sicash-node-partk)
+# - Host Part K datadir: /home/ubuntu/sicash-partk-bootstrap
+# - Host Part K genesis: /home/ubuntu/sicash-partk-genesis.txt
+# - Part J host datadir archived: /home/ubuntu/sicash-partj-archive/
+# - Part J VM/demo/outsider/explorer datadirs left in place (see header)
+# - Part J logs preserved: docs/vote-split-investigation-part-f/evidence/
+#   vm-node-2026-12-14-1222-pre-partk.log,
+#   demo-node-2026-12-14-1222-pre-partk.log,
+#   outsider-node-2026-12-14-1222-pre-partk.log
+#
+# Restore runbook (Part K) — for the watchdog and for manual recovery:
+# 0. The `health` / `status` CLIs print PLAIN TEXT, not JSON.
+#    `health` has height:, state_root:, peers:, seconds_since_last_block:, healthy:.
+# 1. Verify the Part K binary: sha256sum /home/hatch/workspace/sicash-partk-binary/sicash-node
+#    must equal fcbc4ed15d6210d923b0bf1539870c6ba27377077257abd90d758d5f87311008.
+#    The outsider binary (~/workspace/self-serve-audit/outsider-clone/target/release/sicash-node)
+#    must equal the same SHA. If either does not match, STOP and report
+#    to Boss — do not start a node from an unverified binary. NEVER use
+#    the Part J binary (~/workspace/sicash-partj-binary/) or the Part
+#    I/H/G/F/E/D/C binaries — different chains, incompatible chain ids.
+# 2. Check the tunnels: ss -tlnp | grep -E "19333|19443" — both must LISTEN.
+#    Restart any dead tunnel with (one command per tunnel, nohup + &):
+#      ssh -i /home/hatch/.ssh/id_ed25519 -o ProxyCommand='nc -X connect -x 198.19.0.1:3128 %h %p' -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -N -L 19333:127.0.0.1:9333 ubuntu@147.5.119.52
+#      ssh -i /home/hatch/.ssh/id_ed25519 -o ProxyCommand='nc -X connect -x 198.19.0.1:3128 %h %p' -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -N -L 19443:127.0.0.1:9443 ubuntu@147.5.119.52
+#    Keepalives are REQUIRED (the RPC tunnel goes stale without them; the
+#    P2P tunnel has constant gossip traffic so it stays alive). With
+#    ADR-110 re-dial + ADR-114 dial_addr_by_peer, a rebuilt P2P tunnel
+#    should heal on its own within ~5s; restart the VM/demo/outsider
+#    nodes too if the chain is stalled (bootstrap gap >600s) after the
+#    tunnel is back.
+# 3. BEFORE any VM-side node restart, COPY its live log first:
+#      cp /tmp/vm-join-partk.log ~/workspace/sicash/docs/vote-split-investigation-part-f/evidence/vm-node-<YYYY-MM-DD-HHMM>-pre-restart.log
+#      cp /tmp/demo-partk.log ~/workspace/sicash/docs/vote-split-investigation-part-f/evidence/demo-node-<YYYY-MM-DD-HHMM>-pre-restart.log
+#      cp ~/workspace/self-serve-audit/outsider-node-partk.log ~/workspace/sicash/docs/vote-split-investigation-part-f/evidence/outsider-node-<YYYY-MM-DD-HHMM>-pre-restart.log
+#    Every restart truncates the /tmp logs with `>` — the Part F
+#    investigation lost its key standdown/void log lines exactly this
+#    way. A restart also destroys the vote-log evidence a future
+#    investigation needs.
+# 4. Start order — tunnels first, nodes second (mining ON by default;
+#    do NOT add --no-mine, do NOT add --agent):
+#      nohup /home/hatch/workspace/sicash-partk-binary/sicash-node run --datadir /home/hatch/workspace/sicash-vm-join-partk > /tmp/vm-join-partk.log 2>&1 &
+#      nohup /home/hatch/workspace/sicash-partk-binary/sicash-node run --datadir /home/hatch/workspace/sicash-agent-demo-partk > /tmp/demo-partk.log 2>&1 &
+#      nohup ~/workspace/self-serve-audit/outsider-clone/target/release/sicash-node run --datadir ~/workspace/self-serve-audit/outsider-datadir-partk > ~/workspace/self-serve-audit/outsider-node-partk.log 2>&1 &
+#    Each node replays its chain.log on restart, then dials the
+#    bootstrap. If dials fail at first ("bad hello" / TLS timeout), the
+#    tunnel/listener may still be warming up — the node retries; check
+#    the tunnel is LISTENing and wait. Do not kill and restart in a
+#    loop.
+# 5. Verify the restore (all four must agree): run all four health
+#    checks (VM 9444, bootstrap 19443, demo 9445, outsider 9446).
+#    Expect all `healthy: true`, peers 2-3 each (mesh; floor 1 each),
+#    the same `height` (within a few blocks) and the same
+#    `state_root`, and the BOOTSTRAP's `seconds_since_last_block`
+#    small (< 120). Bonded total: recompute from per-validator stakes
+#    (at launch: 3000 + 5xheight — 100 genesis + 1000 VM + 900
+#    demo-bonded + 1000 outsider; the demo's 100 unbond matures at
+#    epoch 2, after which its completion or a re-bond changes the
+#    base; external joins add 1000 each). Wait up to 2 minutes and
+#    re-check once if a node is still syncing — do NOT restart a
+#    syncing node.
+# 6. Stall signal: the BOOTSTRAP's `seconds_since_last_block` (via RPC
+#    19443), NOT the VM node's (its counter resets on restart, ~
+#    uptime). A 2-5 minute gap is a normal DAA/throttling gap — do NOT
+#    restart for that. A gap over 10 minutes means the chain is
+#    stalled. Post-restart round-misalignment (bootstrap rounds
+#    ahead, VM-side nodes voting nil, polka=none) self-heals in
+#    ~10-19 min — do NOT restart for it inside that window; a restart
+#    resets rounds to 0 and RE-CREATES the misalignment. A vote-split
+#    wedge looks different: repeated `own proposal rejected` lines
+#    and split tallies. A wedge is NOT fixed by restarting (proven
+#    3x on Part F) — preserve the logs and report to Boss instead of
+#    looping restarts. A SINGLE `own proposal rejected` is a normal
+#    propose-race (two occurred at Part K launch, chain finalized
+#    on). A STORM of them is the wedge signal. PART K SPECIFIC: the
+#    ADR-123 orphaned-lock signature — `tiebreak freeze` followed by
+#    unanimous prevote+precommit quorum for the winner round after
+#    round with NO finalization — must not recur; ADR-123 is live.
+#    If it appears: STOP, preserve all logs, report to Boss
+#    immediately as an ADR-123 failure; recovery is the coordinated
+#    restart of all nodes including the bootstrap (operator action,
+#    not the watchdog's).
+# 7. If two nodes disagree on `state_root` at the same height (a
+#    fork): STOP. Do NOT restart anything blindly. Preserve both
+#    chain.log files and report the fork to Boss immediately. If the
+#    bootstrap is behind with the SAME root, it is syncing forward —
+#    wait a minute and re-check, do not restart.
+# 8. The bootstrap itself does not answer (tunnel up, RPC dead, VM
+#    node healthy): do NOT restart the host service from the
+#    watchdog. Report it to Boss. The host service is NEVER restarted
+#    except as part of a fresh-launch deploy (or the ADR-123-failure
+#    coordinated recovery, operator-run).
+# 9. Any `precommit power 0 does not reach quorum` (empty finality
+#    proof) on Part K: STOP. Preserve all nodes' logs and report to
+#    Boss — the ADR-109 fix must not fail this way; do not restart
+#    blindly.
+#
+# Never do:
+# - Never use the Part J binary or the Part J datadirs
+#   (~/workspace/sicash-vm-join-partj, ~/workspace/sicash-agent-demo-partj,
+#   ~/workspace/self-serve-audit/outsider-datadir,
+#   /home/ubuntu/sicash-partj-archive) for the live chain. Never use
+#   the Part I/H/G/F/E/D/C binaries or datadirs.
+# - Never restart the bootstrap service on the host except as part of
+#   a deploy (or the operator-run ADR-123-failure recovery).
+# - Never treat a 2-5 minute block gap as a dead chain.
+# - Never restart a VM-side node without copying its log first (step 3).
+# - Never edit MEMORY.md. Never launch mainnet, never decide Q-22 or
+#   the unbonding terms, never change chain parameters.

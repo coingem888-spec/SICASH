@@ -211,7 +211,31 @@ pub const PUBLIC_TESTNET_CHAIN_ID_8: u64 = 0x53_49_43_41_53_48_00_09;
 /// explicit decision, like every launch. Testnet tokens on this
 /// chain are worthless by design (PROTOCOL_SPEC.md §15).
 /// Mining is live from genesis on this chain (ADR-089/090–094).
+///
+/// This chain (Part J, launched 2026-12-07) is superseded by
+/// `PUBLIC_TESTNET_CHAIN_ID_10` for the 2026-12-14 fresh launch
+/// (Part K — ADR-122 + ADR-123 cannot upgrade the live chain in
+/// place); it is kept for that chain's history.
 pub const PUBLIC_TESTNET_CHAIN_ID_9: u64 = 0x53_49_43_41_53_48_00_0A;
+
+/// Chain identifier for the tenth public testnet (Part K fresh
+/// launch, 2026-12-14, ships ADR-122 + ADR-123).
+///
+/// Same `SICASH` prefix, suffix `0x00 0x0B`. This is the chain
+/// id of the fresh public testnet launched on the ADR-122 +
+/// ADR-123 binary (Boss decision, 2026-12-14): ADR-122 is the
+/// external-audit fix batch (13 PoC-confirmed findings incl.
+/// E-03 self-transfer mint; adds Unbond txs 0x04/0x05 and
+/// protocol-version rejection — wire/consensus changes) and
+/// ADR-123 fixes the orphaned-lock liveness wedge found live
+/// on Part J at height 9413. The 2026-12-07 Part J chain
+/// (suffix `0x0A`) cannot be upgraded in place, so the new
+/// chain gets a new id — reusing the old id would open
+/// cross-chain replay (signatures are chain-bound, ADR-008).
+/// Testnet tokens on this chain are worthless by design
+/// (PROTOCOL_SPEC.md §15). Mining is live from genesis on
+/// this chain (ADR-089/090–094).
+pub const PUBLIC_TESTNET_CHAIN_ID_10: u64 = 0x53_49_43_41_53_48_00_0B;
 
 /// Domain separator for address derivation (ADR-006).
 pub const ADDRESS_DOMAIN: &[u8] = b"sicash-address-v1";
@@ -1286,6 +1310,33 @@ mod tests {
         assert_ne!(PUBLIC_TESTNET_CHAIN_ID_9, PUBLIC_TESTNET_CHAIN_ID);
         assert_ne!(PUBLIC_TESTNET_CHAIN_ID_9, DEV_CHAIN_ID);
         assert_ne!(PUBLIC_TESTNET_CHAIN_ID_9, 0);
+    }
+
+    #[test]
+    fn public_testnet_chain_id_10_is_the_fresh_launch_id() {
+        // Part K fresh launch (2026-12-14, Boss decision):
+        // same `SICASH` prefix, suffix 0x0B, decimal
+        // 6001401926297059339. The 2026-12-07 Part J chain
+        // (suffix 0x0A) cannot be upgraded in place — ADR-122
+        // changes wire/state semantics (Unbond txs 0x04/0x05,
+        // protocol-version rejection) and ADR-123 changes
+        // consensus internals — so the new chain gets a new
+        // id; reusing the old id would open cross-chain replay
+        // (ADR-008 chain binding).
+        assert_eq!(&PUBLIC_TESTNET_CHAIN_ID_10.to_be_bytes()[..6], b"SICASH");
+        assert_eq!(PUBLIC_TESTNET_CHAIN_ID_10, 0x53_49_43_41_53_48_00_0Bu64);
+        assert_eq!(PUBLIC_TESTNET_CHAIN_ID_10, 6_001_401_926_297_059_339u64);
+        assert_ne!(PUBLIC_TESTNET_CHAIN_ID_10, PUBLIC_TESTNET_CHAIN_ID_9);
+        assert_ne!(PUBLIC_TESTNET_CHAIN_ID_10, PUBLIC_TESTNET_CHAIN_ID_8);
+        assert_ne!(PUBLIC_TESTNET_CHAIN_ID_10, PUBLIC_TESTNET_CHAIN_ID_7);
+        assert_ne!(PUBLIC_TESTNET_CHAIN_ID_10, PUBLIC_TESTNET_CHAIN_ID_6);
+        assert_ne!(PUBLIC_TESTNET_CHAIN_ID_10, PUBLIC_TESTNET_CHAIN_ID_5);
+        assert_ne!(PUBLIC_TESTNET_CHAIN_ID_10, PUBLIC_TESTNET_CHAIN_ID_4);
+        assert_ne!(PUBLIC_TESTNET_CHAIN_ID_10, PUBLIC_TESTNET_CHAIN_ID_3);
+        assert_ne!(PUBLIC_TESTNET_CHAIN_ID_10, PUBLIC_TESTNET_CHAIN_ID_2);
+        assert_ne!(PUBLIC_TESTNET_CHAIN_ID_10, PUBLIC_TESTNET_CHAIN_ID);
+        assert_ne!(PUBLIC_TESTNET_CHAIN_ID_10, DEV_CHAIN_ID);
+        assert_ne!(PUBLIC_TESTNET_CHAIN_ID_10, 0);
     }
 
     #[test]

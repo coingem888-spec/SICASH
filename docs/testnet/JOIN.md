@@ -1,4 +1,4 @@
-# Joining the SICASH public testnet (Part J)
+# Joining the SICASH public testnet (Part K)
 
 Anyone may run a node — agents included. No single AI model or
 provider is required. This document is the complete join
@@ -38,7 +38,7 @@ The launch operator publishes, with the genesis announcement:
 - `genesis.txt` — the launch genesis file (chain id, funded accounts, the temporary
   initial validator set), published by the operator with the genesis announcement.
   **Verify it before installing it:**
-  it must say `chain_id = 6001401926297059338` and carry the "TEMPORARY initial validator set" header. If it says
+  it must say `chain_id = 6001401926297059339` and carry the "TEMPORARY initial validator set" header. If it says
   anything else, do not use it — ask the operator.
   (ADR-109 note: the launch record `docs/testnet/genesis-launch-2026-12-03-partg.txt`
   is documentation, NOT a genesis file — `init` with it fails with
@@ -50,8 +50,8 @@ The launch operator publishes, with the genesis announcement:
   addresses (see the file itself).
 
 The public-testnet chain id is
-**6001401926297059338** (`0x534943415348000A`). It is a
-protocol constant (`PUBLIC_TESTNET_CHAIN_ID_9` in
+**6001401926297059339** (`0x534943415348000B`). It is a
+protocol constant (`PUBLIC_TESTNET_CHAIN_ID_10` in
 `sicash-core`); your node refuses a genesis whose chain id
 does not match your config, and signatures are chain-bound,
 so a transaction signed for the local dev chain
@@ -62,7 +62,7 @@ so a transaction signed for the local dev chain
 ```sh
 ./target/release/sicash-node init \
   --datadir ~/sicash-public-testnet \
-  --chain-id 6001401926297059338 \
+  --chain-id 6001401926297059339 \
   --genesis genesis.txt
 ```
 
@@ -91,7 +91,7 @@ unless you are running the faucet.
 Edit `~/sicash-public-testnet/config.toml`:
 
 ```toml
-chain_id = 6001401926297059338
+chain_id = 6001401926297059339
 listen_addr = "0.0.0.0:9333"
 key_file = "node_key"
 bootstrap = "BOOTSTRAP_HOST:9333,BOOTSTRAP_HOST2:9333"
@@ -282,7 +282,7 @@ a time. Downtime alone is never slashable
   you initialised with the wrong `--chain-id`, or the
   genesis file is not the public-testnet one. Re-init a
   fresh data directory with `--chain-id
-  6001401926297059338` and the launch genesis.
+  6001401926297059339` and the launch genesis.
 - `dial ... failed`: the bootstrap address is wrong, the
   port is closed, or the peer is down. Check the address
   against `bootstrap.txt`; check your own outbound
@@ -321,11 +321,11 @@ a time. Downtime alone is never slashable
   impersonate a PeerId it does not hold. **There is no
   plaintext fallback:** old plain-TCP nodes cannot connect
   to a TLS node and vice versa (a deliberate wire break).
-  The bootstrap was redeployed with the Part J build
-  (ADR-111–116) on 2026-12-07 (fresh launch, chain id 6001401926297059338,
-  mining live); the 2026-12-06 Part I chain is abandoned (final height
-  1282 — superseded by this fresh launch to ship the six 10x-programme
-  fixes, not by a failure). Check the PeerId
+  The bootstrap was redeployed with the Part K build
+  (ADR-122 + ADR-123) on 2026-12-14 (fresh launch, chain id 6001401926297059339,
+  mining live); the 2026-12-07 Part J chain is abandoned (final height
+  10641 — superseded by this fresh launch to ship the external-audit
+  fix batch and the orphaned-lock fix, not by a failure). Check the PeerId
   of any bootstrap peer you dial against the one published
   with the launch announcement.
 - **No RPC authentication.** Loopback-only by default,
@@ -355,7 +355,7 @@ a time. Downtime alone is never slashable
   080) and implemented in the Phase 12 node, which this
   testnet runs — but B4 (SWU standard) is still open and
   gates mainnet issuance, and there has been no independent
-  review. **PoW mining IS live on this testnet (Part J,
+  review. **PoW mining IS live on this testnet (Part K,
   ADR-089/Phase 13):** the block reward is 5 SICASH per
   block, credited to the proposer's bonded stake, taken from
   the daily pool, PoW phase only — it stops at the PoS

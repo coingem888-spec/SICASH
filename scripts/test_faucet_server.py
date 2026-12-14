@@ -82,7 +82,7 @@ class _ServerBase(unittest.TestCase):
             "--datadir", self.dir,
             "--rpc", "127.0.0.1:9443",
             "--faucet-address", FAUCET_ADDR,
-            "--chain-id", "6001401926297059338",
+            "--chain-id", "6001401926297059339",
             "--ip-limit", str(self.ip_limit),
             "--ip-state", os.path.join(self.dir, "ip-counts.json"),
             "--cli-timeout", str(self.cli_timeout),
@@ -132,7 +132,7 @@ class FaucetServerTests(_ServerBase):
         code, obj, _ = self.request("GET", "/health")
         self.assertEqual(code, 200)
         self.assertTrue(obj["ok"])
-        self.assertEqual(obj["chain_id"], 6001401926297059338)
+        self.assertEqual(obj["chain_id"], 6001401926297059339)
         self.assertEqual(obj["amount"], 1000)
 
     def test_valid_drip_returns_tx_hash_and_fixed_amount(self):
