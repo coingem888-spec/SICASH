@@ -103,6 +103,21 @@ use crate::{quorum_threshold, votes_conflict, DoubleSignEvidence, Proposal, Vote
 /// the behavior, not the number.
 pub const EVIDENCE_PRUNE_AFTER_HEIGHTS: u64 = 100;
 
+/// Maximum fully-validated proposals retained per height in
+/// `Engine::seen_proposals` (ADR-123). The cache exists so a
+/// block that reached a precommit quorum can always be
+/// finalized — and a lock on it can always retain its body —
+/// even when the per-round proposal slot no longer holds it.
+/// 64 distinct valid blocks at one height is far beyond any
+/// honest split (one per validator per round, and rounds
+/// converge in a handful); the cap only bounds memory against
+/// a Byzantine proposer flooding distinct valid blocks. The
+/// pending-finality hash, the locked hash, and the retained
+/// tie-break winner are exempt from the cap (see
+/// `Engine::cache_proposal`): those are exactly the hashes
+/// finalization may need.
+pub const MAX_SEEN_PROPOSALS: usize = 64;
+
 /// A value this node is locked on (Tendermint lock rule, ADR-014).
 ///
 /// Part F wedge fix: the lock used to remember only the hash, so a
@@ -627,6 +642,26 @@ pub struct Engine {
     /// is untouched), only as a prevote fallback when it holds
     /// no proposal this round. Cleared on height advance.
     prevote_fallback: Option<Proposal>,
+    /// Every proposal at this height that passed full evidence
+    /// + block validation, keyed by block hash (ADR-123).
+    /// Per-height state: cleared by [`Engine::advance_height`],
+    /// deliberately NOT cleared per round — surviving rounds is
+    /// the point. Before ADR-123 the only retained bodies were
+    /// the current round's slot (`proposal`, cleared by
+    /// `advance_round`) and the node's `prevote_fallback`; a
+    /// competing valid proposal rejected as `DuplicateProposal`
+    /// had its body discarded unvalidated, so when the
+    /// tie-break winner was precommitted in a later round than
+    /// it was proposed, every node locked with `block: None`
+    /// and `finalize_by_hash` starved on `pending_finality`
+    /// despite unanimous quorum precommits (live Part J height
+    /// 9413). Lock retention and finalization now resolve the
+    /// body from slot → this cache → `prevote_fallback`. Only
+    /// proposals that passed BOTH validations are ever inserted
+    /// (see `cache_proposal`); finality still requires a
+    /// precommit quorum for the hash. Capped at
+    /// [`MAX_SEEN_PROPOSALS`] with priority exemptions.
+    seen_proposals: BTreeMap<Hash, Proposal>,
     /// Future-round votes buffered while this node is behind
     /// (ADR-111): signature-valid votes from current validators
     /// for the same height at a round above the engine's own,
@@ -689,6 +724,7 @@ impl Engine {
             expected_pow_target: None,
             pow_verifier: None,
             prevote_fallback: None,
+            seen_proposals: BTreeMap::new(),
             buffered_votes: BTreeMap::new(),
             prevoted_round: None,
             precommitted_round: None,
@@ -843,12 +879,24 @@ impl Engine {
         self.proposal.as_ref()
     }
 
-    /// The locked block, when the node is locked and retained the
-    /// block at lock time. The node re-proposes this block while
-    /// locked (Part F wedge fix, primary). `None` when unlocked,
-    /// or when the lock was taken without holding the proposal.
+    /// The locked block, when the node is locked. The node
+    /// re-proposes this block while locked (Part F wedge fix,
+    /// primary). Resolves the body from the lock's retained
+    /// block, else from the validated-proposal cache /
+    /// prevote fallback by locked hash (ADR-123): a lock taken
+    /// in a round after the block was proposed retains no body
+    /// of its own, but the body was validated and cached when
+    /// the proposal arrived. `None` when unlocked, or when the
+    /// locked hash's body was never validated by this node
+    /// (a polka is a tally, not a proposal — the node then
+    /// falls back to proposing mined blocks, as before).
     pub fn locked_block(&self) -> Option<&Block> {
-        self.locked.as_ref().and_then(|l| l.block.as_ref())
+        let locked = self.locked.as_ref()?;
+        if let Some(block) = &locked.block {
+            return Some(block);
+        }
+        self.resolve_proposal(locked.block_hash)
+            .map(|p| &p.block)
     }
 
     /// Set the prevote fallback to `proposal` (Part F fix,
@@ -1375,6 +1423,9 @@ impl Engine {
             if let Err(e) = self.validate_proposal_block(&proposal, state, mode, true) {
                 return ProposalOutcome::Rejected(e);
             }
+            // ADR-123: retain the validated body for the whole
+            // height, not just this round's slot.
+            self.cache_proposal(&proposal);
             self.jump_to_round(proposal.round);
             self.proposal = Some(proposal);
             self.maybe_finalize_pending();
@@ -1390,23 +1441,102 @@ impl Engine {
                 got: proposal.proposer,
             });
         }
-        if let Some(existing) = &self.proposal {
-            if existing.block.hash() == proposal.block.hash() {
-                return ProposalOutcome::Accepted; // Idempotent.
-            }
-            return ProposalOutcome::Rejected(ProposalError::DuplicateProposal {
-                existing: existing.block.hash(),
-            });
-        }
+        // ADR-123: validate BEFORE the slot decision, and cache
+        // every proposal that passes. The old order returned
+        // `DuplicateProposal` for a competing proposal without
+        // validating it and discarded its body; when that
+        // competitor later won the tie-break and reached a
+        // precommit quorum, no node held its body, every lock
+        // was orphaned (`block: None`), and finalization
+        // starved on `pending_finality` (live Part J height
+        // 9413). Validation first costs one block validation
+        // per competing proposal (split rounds only — the same
+        // validation the node used to run afterwards through
+        // `check_proposal_valid` for tie-break candidates).
         if let Err(e) = self.validate_evidence(&proposal.evidence, proposal.height) {
             return ProposalOutcome::Rejected(e);
         }
         if let Err(e) = self.validate_proposal_block(&proposal, state, mode, true) {
             return ProposalOutcome::Rejected(e);
         }
+        self.cache_proposal(&proposal);
+        if let Some(existing) = &self.proposal {
+            if existing.block.hash() == proposal.block.hash() {
+                return ProposalOutcome::Accepted; // Idempotent.
+            }
+            let existing = existing.block.hash();
+            // The competing body stays cached (ADR-123). If a
+            // precommit quorum for it was already observed, the
+            // pending finality resolves from the cache now
+            // instead of waiting for a re-proposal that an
+            // orphaned lock could never make.
+            self.maybe_finalize_pending();
+            return ProposalOutcome::Rejected(ProposalError::DuplicateProposal { existing });
+        }
         self.proposal = Some(proposal);
         self.maybe_finalize_pending();
         ProposalOutcome::Accepted
+    }
+
+    /// Retain a fully-validated proposal's body for the rest of
+    /// this height (ADR-123). Callers must have run BOTH
+    /// `validate_evidence` and `validate_proposal_block`
+    /// successfully — only validated bodies may ever be
+    /// finalized from the cache, and finality still requires a
+    /// precommit quorum for the hash. First validated copy
+    /// wins: a re-proposal of the same block (e.g. a locked
+    /// re-proposal carrying different evidence) does not
+    /// replace the cached copy, matching the first-seen rule
+    /// the slot already applied. Cap: insert while the cache
+    /// holds fewer than [`MAX_SEEN_PROPOSALS`] entries; at the
+    /// cap, still insert the hashes finalization may need —
+    /// the pending-finality hash, the locked hash, and the
+    /// retained tie-break winner (`prevote_fallback`) — and
+    /// skip caching anything else (the proposal's outcome is
+    /// unaffected either way).
+    fn cache_proposal(&mut self, proposal: &Proposal) {
+        let hash = proposal.block.hash();
+        if self.seen_proposals.contains_key(&hash) {
+            return;
+        }
+        let priority = self.pending_finality == Some(hash)
+            || self
+                .locked
+                .as_ref()
+                .map_or(false, |l| l.block_hash == hash)
+            || self
+                .prevote_fallback
+                .as_ref()
+                .map_or(false, |p| p.block.hash() == hash);
+        if self.seen_proposals.len() < MAX_SEEN_PROPOSALS || priority {
+            self.seen_proposals.insert(hash, proposal.clone());
+        }
+    }
+
+    /// Resolve a validated proposal by block hash (ADR-123):
+    /// the current round's slot first (preserving the evidence
+    /// choice finalization always made when the slot matched),
+    /// then the per-height validated cache, then the retained
+    /// tie-break winner. Every source holds only proposals
+    /// that passed full validation on this node.
+    fn resolve_proposal(&self, hash: Hash) -> Option<&Proposal> {
+        if let Some(p) = &self.proposal {
+            if p.block.hash() == hash {
+                return Some(p);
+            }
+        }
+        if let Some(p) = self.seen_proposals.get(&hash) {
+            return Some(p);
+        }
+        self.prevote_fallback
+            .as_ref()
+            .filter(|p| p.block.hash() == hash)
+    }
+
+    /// The validated block body for `hash`, if this node holds
+    /// it in any retained form (ADR-123 lock retention).
+    fn resolve_block_body(&self, hash: Hash) -> Option<Block> {
+        self.resolve_proposal(hash).map(|p| p.block.clone())
     }
 
     /// Validate a proposal WITHOUT touching any round or proposal
@@ -1415,19 +1545,21 @@ impl Engine {
     /// `on_proposal` runs, in the same order, minus the
     /// first-seen decision itself.
     ///
-    /// ADR-107 (tie-break): `on_proposal` rejects a competing
-    /// proposal as `DuplicateProposal` BEFORE validating it, so a
-    /// loser never learns whether the block that beat it is real.
-    /// The tie-break may only trust a competitor that is actually
-    /// valid — otherwise any peer could freeze the tie-break on a
-    /// garbage hash (one tiny-hash invalid proposal per round)
-    /// and stall the height while standing the honest nodes down.
-    /// The node therefore re-validates a duplicate-rejected
-    /// competitor through here before recording it as a
-    /// tie-break candidate. Cost is one RandomX light verify per
-    /// duplicate proposal (split rounds only); acceptance still
-    /// goes through `on_proposal` alone, so this changes no
-    /// consensus rule and no vote path.
+    /// ADR-107 (tie-break): the tie-break may only trust a
+    /// competitor that is actually valid — otherwise any peer
+    /// could freeze the tie-break on a garbage hash (one
+    /// tiny-hash invalid proposal per round) and stall the
+    /// height while standing the honest nodes down. The node
+    /// therefore re-validates a duplicate-rejected competitor
+    /// through here before recording it as a tie-break
+    /// candidate. (Since ADR-123 `on_proposal` itself validates
+    /// before the slot decision, so a `DuplicateProposal`
+    /// rejection already implies validity; this re-check is
+    /// retained as the node's independent confirmation and
+    /// stays a pure check — it never caches, never touches the
+    /// slot, and acceptance still goes through `on_proposal`
+    /// alone, so this changes no consensus rule and no vote
+    /// path.)
     pub fn check_proposal_valid(
         &mut self,
         proposal: &Proposal,
@@ -1637,11 +1769,11 @@ impl Engine {
     /// sets when casting, retaining the block when the proposal
     /// for it is held (Part F fix).
     fn restore_own_lock(&mut self, hash: Hash) {
-        let block = self
-            .proposal
-            .as_ref()
-            .filter(|p| p.block.hash() == hash)
-            .map(|p| p.block.clone());
+        // ADR-123: same body resolution as `take_precommit`
+        // (slot → validated cache → tie-break fallback), so a
+        // lock restored after a restart is not orphaned when
+        // the block was proposed in an earlier round.
+        let block = self.resolve_block_body(hash);
         self.locked = Some(LockedValue {
             block_hash: hash,
             round: self.round,
@@ -1803,16 +1935,21 @@ impl Engine {
         self.precommitted_round = Some(self.round);
         if let Some(hash) = choice {
             // Part F fix: retain the locked BLOCK, not just its
-            // hash — but only when this node actually holds the
-            // proposal for it (the usual case: the polka is for
-            // the block it prevoted). A polka for a hash whose
-            // proposal was never held leaves `block: None`, and
-            // the node falls back to today's behaviour.
-            let block = self
-                .proposal
-                .as_ref()
-                .filter(|p| p.block.hash() == hash)
-                .map(|p| p.block.clone());
+            // hash. ADR-123: resolve the body from the slot, the
+            // validated-proposal cache, or the retained
+            // tie-break winner — not the slot alone. The slot
+            // holds only the current round's proposal and is
+            // cleared every round, so a polka for a block
+            // proposed in an earlier round (the tie-break
+            // winner, live Part J height 9413) used to lock with
+            // `block: None` on every node, including the
+            // winner's proposer, and the locked value could
+            // never be re-proposed or finalized. A polka for a
+            // hash whose proposal this node never validated
+            // still leaves `block: None` (`locked_block` then
+            // also resolves through the cache), and the node
+            // falls back to today's behaviour.
+            let block = self.resolve_block_body(hash);
             self.locked = Some(LockedValue {
                 block_hash: hash,
                 round: self.round,
@@ -2114,8 +2251,10 @@ impl Engine {
         }
     }
 
-    /// Finalize the block with `hash` if the proposal for it is
-    /// held; otherwise remember the hash as pending finality.
+    /// Finalize the block with `hash` if a validated proposal
+    /// for it is held (slot, cache, or tie-break fallback —
+    /// ADR-123); otherwise remember the hash as pending
+    /// finality.
     /// The precommits for `hash` recorded in `round`'s tally.
     /// Unsigned placeholders for the node's own vote are included
     /// as recorded — the caller signs and repairs them via
@@ -2155,37 +2294,49 @@ impl Engine {
                 },
             );
         }
-        if let Some(proposal) = &self.proposal {
-            if proposal.block.hash() == hash {
-                // ADR-109: prefer the recorded quorum proof; only
-                // fall back to the current round's precommits when
-                // no proof was recorded (same as the old behavior).
-                let precommits = match self.quorum_proofs.get(&hash) {
-                    Some(proof) => {
-                        debug_assert!(
-                            proof.precommits.iter().all(|sv| sv.vote.round == proof.round),
-                            "recorded quorum proof must be single-round"
-                        );
-                        proof.precommits.clone()
-                    }
-                    None => self.precommits_for_hash(self.round, hash),
-                };
-                // The finalized block carries the proposal's
-                // evidence (ADR-015): every node that applies this
-                // block applies the same slashes from it. The
-                // evidence is also held for `advance_height`,
-                // which records it as applied once the caller has
-                // applied the block (ADR-052).
-                let evidence = proposal.evidence.clone();
-                self.last_finalized_evidence = evidence.clone();
-                self.finalized = Some(FinalizedBlock {
-                    block: proposal.block.clone(),
-                    precommits,
-                    evidence,
-                });
-                self.pending_finality = None;
-                return;
-            }
+        // ADR-123: resolve the proposal to finalize from the
+        // slot, the validated-proposal cache, or the retained
+        // tie-break winner — not the slot alone. The slot is
+        // cleared every round, so a quorum for a block proposed
+        // in an earlier round used to leave `pending_finality`
+        // set forever: the body existed nowhere (every lock was
+        // orphaned too), so nobody could re-propose it (live
+        // Part J height 9413). Every resolution source holds
+        // only fully-validated proposals, and this function is
+        // only called after a precommit quorum for `hash` was
+        // observed, so the safety rule is unchanged: validated
+        // body + quorum, or no finality.
+        let resolved = self
+            .resolve_proposal(hash)
+            .map(|p| (p.block.clone(), p.evidence.clone()));
+        if let Some((block, evidence)) = resolved {
+            // ADR-109: prefer the recorded quorum proof; only
+            // fall back to the current round's precommits when
+            // no proof was recorded (same as the old behavior).
+            let precommits = match self.quorum_proofs.get(&hash) {
+                Some(proof) => {
+                    debug_assert!(
+                        proof.precommits.iter().all(|sv| sv.vote.round == proof.round),
+                        "recorded quorum proof must be single-round"
+                    );
+                    proof.precommits.clone()
+                }
+                None => self.precommits_for_hash(self.round, hash),
+            };
+            // The finalized block carries the proposal's
+            // evidence (ADR-015): every node that applies this
+            // block applies the same slashes from it. The
+            // evidence is also held for `advance_height`,
+            // which records it as applied once the caller has
+            // applied the block (ADR-052).
+            self.last_finalized_evidence = evidence.clone();
+            self.finalized = Some(FinalizedBlock {
+                block,
+                precommits,
+                evidence,
+            });
+            self.pending_finality = None;
+            return;
         }
         self.pending_finality = Some(hash);
     }
@@ -2399,6 +2550,10 @@ impl Engine {
         self.pending_finality = None;
         // ADR-109: quorum proofs are per-height, like the tallies.
         self.quorum_proofs = BTreeMap::new();
+        // ADR-123: validated-proposal bodies are per-height
+        // too — a body validated against the old height's state
+        // must never finalize at the new height.
+        self.seen_proposals = BTreeMap::new();
         self.parent_hash = parent.hash();
         self.parent_height = Some(parent.height);
         self.recent_timestamps.push_back(parent.timestamp);
@@ -3961,6 +4116,113 @@ mod tests {
             engine.locked_block(),
             None,
             "no proposal held at lock time means no block retained"
+        );
+    }
+
+    #[test]
+    fn duplicate_rejected_winner_locks_with_body_and_finalizes_next_round() {
+        // ADR-123 regression (live Part J height 9413): B loses
+        // round 0's first-seen race to A and is rejected as a
+        // duplicate. B then wins the tie-break: in round 1 every
+        // validator prevotes and precommits B — but B is never
+        // re-proposed (in the live wedge nobody could re-propose
+        // it: every lock was orphaned). Before ADR-123 the lock
+        // taken in round 1 retained no body (the slot was empty)
+        // and finalization starved on `pending_finality` despite
+        // the unanimous quorum. Now B's validated body is cached
+        // at rejection time, the round-1 lock retains it, and
+        // the precommit quorum finalizes B from the cache.
+        let (state, set, keys) = four_validator_state();
+        let me = addr_of(0x11);
+        let mut engine = engine_for(set, me);
+        let proposer0 = engine.proposer_for(0).unwrap();
+        let block_a = build_block(&state, 0, Hash::zero(), proposer0, pubkey_of(&keys, proposer0), NOW);
+        let hash_a = block_a.hash();
+        let block_b = build_block(&state, 0, Hash::zero(), proposer0, pubkey_of(&keys, proposer0), NOW + 1);
+        let hash_b = block_b.hash();
+        assert_ne!(hash_a, hash_b);
+        assert_eq!(
+            engine.on_proposal(proposal(block_a, 0), &state),
+            ProposalOutcome::Accepted
+        );
+        assert_eq!(
+            engine.on_proposal(proposal(block_b.clone(), 0), &state),
+            ProposalOutcome::Rejected(ProposalError::DuplicateProposal { existing: hash_a }),
+            "the competing valid proposal still loses the slot"
+        );
+        assert!(
+            engine.seen_proposals.contains_key(&hash_b),
+            "but its validated body is cached for the height (ADR-123)"
+        );
+        // Round 1: the slot is cleared and B is never re-proposed.
+        engine.advance_round();
+        assert!(!engine.has_proposal(), "round advance clears the slot");
+        for k in &keys[1..] {
+            let sv = signed_vote(DEV_CHAIN_ID, k, 0, 1, VoteType::Prevote, Some(hash_b));
+            assert_eq!(engine.on_vote(sv), VoteOutcome::Accepted);
+        }
+        let pre = engine.take_precommit().expect("polka for B precommits");
+        assert_eq!(pre.block_hash, Some(hash_b));
+        assert_eq!(
+            engine.locked_block(),
+            Some(&block_b),
+            "the round-1 lock retains B's body from the cache, not an orphaned hash"
+        );
+        // Complete the precommit quorum for B (own + 2 peers).
+        for k in &keys[1..3] {
+            let sv = signed_vote(DEV_CHAIN_ID, k, 0, 1, VoteType::Precommit, Some(hash_b));
+            assert_eq!(engine.on_vote(sv), VoteOutcome::Accepted);
+        }
+        let fin = engine
+            .finalized()
+            .expect("quorum for the cached winner finalizes without any re-proposal");
+        assert_eq!(fin.block.hash(), hash_b);
+        assert_eq!(fin.precommits.len(), 3, "finality proof is the round-1 quorum");
+        assert_eq!(engine.pending_finality, None);
+    }
+
+    #[test]
+    fn precommit_quorum_for_cached_competitor_finalizes_while_slot_holds_other() {
+        // ADR-123 regression, same-round form (live Part J
+        // height 9413): the slot holds A while a precommit
+        // quorum for the duplicate-rejected B is observed.
+        // Before ADR-123 `finalize_by_hash` required the slot to
+        // match, so this set `pending_finality` and waited for a
+        // B proposal that could never be re-proposed. Now B
+        // finalizes from the validated cache immediately.
+        let (state, set, keys) = four_validator_state();
+        let me = addr_of(0x11);
+        let mut engine = engine_for(set, me);
+        let proposer0 = engine.proposer_for(0).unwrap();
+        let block_a = build_block(&state, 0, Hash::zero(), proposer0, pubkey_of(&keys, proposer0), NOW);
+        let hash_a = block_a.hash();
+        let block_b = build_block(&state, 0, Hash::zero(), proposer0, pubkey_of(&keys, proposer0), NOW + 1);
+        let hash_b = block_b.hash();
+        assert_eq!(
+            engine.on_proposal(proposal(block_a, 0), &state),
+            ProposalOutcome::Accepted
+        );
+        assert_eq!(
+            engine.on_proposal(proposal(block_b, 0), &state),
+            ProposalOutcome::Rejected(ProposalError::DuplicateProposal { existing: hash_a })
+        );
+        for k in &keys[1..] {
+            let sv = signed_vote(DEV_CHAIN_ID, k, 0, 0, VoteType::Precommit, Some(hash_b));
+            assert_eq!(engine.on_vote(sv), VoteOutcome::Accepted);
+        }
+        assert_eq!(
+            engine.proposal().map(|p| p.block.hash()),
+            Some(hash_a),
+            "the slot still holds A — finalization cannot have come from it"
+        );
+        let fin = engine
+            .finalized()
+            .expect("quorum for B finalizes from the cache immediately");
+        assert_eq!(fin.block.hash(), hash_b);
+        assert_eq!(fin.precommits.len(), 3);
+        assert_eq!(
+            engine.pending_finality, None,
+            "pending finality must not remain set once the cached body resolves"
         );
     }
 
