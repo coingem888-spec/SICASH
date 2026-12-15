@@ -16,7 +16,9 @@
 //! Some(0)`) so no RandomX verifier is initialised.
 
 use ed25519_dalek::SigningKey;
-use sicash_consensus::engine::{verify_finality_proof, FinalityProofError, MAX_ROUND_JUMP};
+use sicash_consensus::engine::{
+    verify_finality_proof, FinalityProofError, MAX_VALIDATED_ROUND_JUMP,
+};
 use sicash_consensus::transition::{initial_validator_set, validator_set_for_height};
 use sicash_consensus::validator_set::ValidatorSet;
 use sicash_consensus::vote::SignedVote;
@@ -148,50 +150,80 @@ fn double_sign_evidence(seed: u8, height: u64) -> DoubleSignEvidence {
 }
 
 // ---------------------------------------------------------------------
-// C2 [High] Proposal round-jump cap. The vote path caps jumps at
-// MAX_ROUND_JUMP = 64; the proposal path must too, and
-// `advance_round` at u32::MAX must be terminal-safe (pinned by
-// the `advance_round_at_max_is_terminal_safe` unit test in
-// engine.rs, since the cap makes MAX unreachable from round 0).
+// C2 [High] Proposal round-jump cap — SUPERSEDED by ADR-124.
+// C2 capped proposal jumps at the vote cap (64) to stop a
+// proposer dragging engines to u32::MAX. Live Part K height
+// 531 (2026-12-14) proved the cap itself is a liveness bug:
+// after a cell replacement the restarted engines sat 149
+// rounds behind the bootstrap, every fully valid proposal
+// was rejected WrongRound, and the chain stalled 30+
+// minutes. ADR-124: a proposal that passes full validation
+// (designated proposer in PoS, evidence, block incl. PoW)
+// may jump up to MAX_VALIDATED_ROUND_JUMP; the u32::MAX
+// drag stays impossible (second test below, unchanged).
+// `advance_round` at u32::MAX stays terminal-safe (pinned by
+// the `advance_round_at_max_is_terminal_safe` unit test).
 // ---------------------------------------------------------------------
 
 #[test]
-fn regression_c2_proposal_jump_beyond_vote_cap_rejected() {
+fn regression_adr124_validated_proposal_jumps_beyond_vote_cap() {
     let (state, set, keys) = four_validator_pos_state();
-    // One past the vote-path cap: a vote this far ahead is
-    // rejected WrongRound; a proposal must be too.
-    let jump_round = MAX_ROUND_JUMP + 1;
-    let attacker = set
+    // The Part K 531 shape: engine at round 0, peers 149
+    // rounds ahead. A valid proposal from the designated
+    // proposer at that round must be accepted and must move
+    // the engine — under C2 it was rejected and the height
+    // could never finalize.
+    let jump_round = 149;
+    let proposer = set
         .proposer_for(DEV_CHAIN_ID, 0, jump_round)
         .expect("non-empty set has a proposer");
     let honest = [0x11u8, 0x22, 0x33, 0x44]
         .into_iter()
         .map(addr_of)
-        .find(|a| *a != attacker)
+        .find(|a| *a != proposer)
         .unwrap();
     let mut engine = Engine::new(DEV_CHAIN_ID, honest, 0, set.clone(), Hash::zero(), None, NOW);
     assert_eq!(engine.round(), 0);
 
-    let block = build_block(&state, 0, attacker, pubkey_of(&keys, attacker), NOW);
-    let outcome = engine.on_proposal(proposal(block, jump_round, attacker), &state);
+    let block = build_block(&state, 0, proposer, pubkey_of(&keys, proposer), NOW);
+    let outcome = engine.on_proposal(proposal(block, jump_round, proposer), &state);
+    assert_eq!(outcome, ProposalOutcome::Accepted);
+    assert_eq!(engine.round(), jump_round, "validated proposal jumps the gap");
+    assert!(engine.has_proposal());
 
+    // An INVALID far-round proposal (wrong proposer for the
+    // round) is still rejected and does not move the engine:
+    // validation, not distance, is the gate.
+    let (state, set, keys) = four_validator_pos_state();
+    let mut engine = Engine::new(DEV_CHAIN_ID, honest, 0, set.clone(), Hash::zero(), None, NOW);
+    let designated = set.proposer_for(DEV_CHAIN_ID, 0, jump_round).unwrap();
+    let impostor = [0x11u8, 0x22, 0x33, 0x44]
+        .into_iter()
+        .map(addr_of)
+        .find(|a| *a != designated)
+        .unwrap();
+    let block = build_block(&state, 0, impostor, pubkey_of(&keys, impostor), NOW);
+    let outcome = engine.on_proposal(proposal(block, jump_round, impostor), &state);
+    assert!(matches!(
+        outcome,
+        ProposalOutcome::Rejected(ProposalError::WrongProposer { .. })
+    ));
+    assert_eq!(engine.round(), 0, "invalid far proposal must not jump");
+
+    // Beyond the validated ceiling the proposal is rejected
+    // WrongRound before validation (the u32::MAX drag guard).
+    let beyond = MAX_VALIDATED_ROUND_JUMP + 1;
+    let proposer = set.proposer_for(DEV_CHAIN_ID, 0, beyond).unwrap();
+    let block = build_block(&state, 0, proposer, pubkey_of(&keys, proposer), NOW);
+    let outcome = engine.on_proposal(proposal(block, beyond, proposer), &state);
     assert_eq!(
         outcome,
         ProposalOutcome::Rejected(ProposalError::WrongRound {
             expected: 0,
-            got: jump_round,
+            got: beyond,
         })
     );
-    assert_eq!(engine.round(), 0, "engine must not jump past the cap");
-    assert!(!engine.has_proposal());
-
-    // Boundary: a jump of exactly MAX_ROUND_JUMP is allowed,
-    // exactly like the vote path.
-    let cap_proposer = set.proposer_for(DEV_CHAIN_ID, 0, MAX_ROUND_JUMP).unwrap();
-    let block = build_block(&state, 0, cap_proposer, pubkey_of(&keys, cap_proposer), NOW);
-    let outcome = engine.on_proposal(proposal(block, MAX_ROUND_JUMP, cap_proposer), &state);
-    assert_eq!(outcome, ProposalOutcome::Accepted);
-    assert_eq!(engine.round(), MAX_ROUND_JUMP);
+    assert_eq!(engine.round(), 0);
 }
 
 #[test]
@@ -590,4 +622,100 @@ fn regression_c8_total_power_saturates() {
     let set = ValidatorSet::from_records_at(&records, 0);
     assert_eq!(set.total_power(), u128::MAX);
     assert!(set.proposer_for(DEV_CHAIN_ID, 0, 0).is_some());
+}
+
+// ---------------------------------------------------------------------
+// ADR-125 Valid value: a polka'd block survives a burned
+// precommit. Live Part K height 891 (2026-12-15): rounds
+// 116/119/121 polka'd block 5a63..ad50, but the bootstrap's
+// precommit was burned on nil by `precommit_timeout` before
+// the polka was visible in its tally, so it never locked;
+// with no validValue (ADR-014 deferred it) its prevote
+// consulted only the current round's slot, and running a
+// round ahead it cast timeout nils against the locked
+// majority for 118 rounds. The fix records the polka'd
+// (hash, round) from the local tally and prevotes it in
+// later rounds. This test uses only the public API and
+// fails against the pre-fix engine (the round-1 prevote is
+// `None` — the node waits, then nils on timeout).
+// ---------------------------------------------------------------------
+
+#[test]
+fn regression_adr125_valid_value_survives_burned_precommit() {
+    let (state, set, keys) = four_validator_pos_state();
+    let me = addr_of(0x11);
+    let mut engine = Engine::new(DEV_CHAIN_ID, me, 0, set, Hash::zero(), None, NOW);
+    let proposer0 = engine.proposer_for(0).unwrap();
+    let block_x = build_block(&state, 0, proposer0, pubkey_of(&keys, proposer0), NOW);
+    let hash_x = block_x.hash();
+    assert_eq!(
+        engine.on_proposal(proposal(block_x, 0, proposer0), &state),
+        ProposalOutcome::Accepted
+    );
+    // Own prevote for X; the precommit timeout burns the
+    // round's precommit on nil before the polka is visible.
+    let mine = engine.take_prevote().expect("node prevotes its proposal");
+    assert_eq!(mine.block_hash, Some(hash_x));
+    let burned = engine
+        .precommit_timeout()
+        .expect("timeout burns the precommit");
+    assert_eq!(burned.block_hash, None);
+    // The polka for X forms; the one-shot precommit is spent,
+    // so no lock and no finality this round.
+    for k in &keys[1..] {
+        let sv = signed_vote(k, 0, 0, VoteType::Prevote, Some(hash_x));
+        assert_eq!(engine.on_vote(sv), VoteOutcome::Accepted);
+    }
+    assert_eq!(engine.prevote_polka(0), Some(Some(hash_x)));
+    assert!(engine.take_precommit().is_none());
+    assert!(engine.finalized().is_none());
+    // Round 1, slot empty: the valid value is prevoted.
+    // Pre-fix the engine waits here (`None`) and the height
+    // splits exactly as it did live.
+    engine.advance_round();
+    assert!(!engine.has_proposal());
+    let prevote = engine
+        .take_prevote()
+        .expect("valid value prevoted after the burned precommit");
+    assert_eq!(prevote.block_hash, Some(hash_x));
+    // The round-1 polka precommits X and finalizes it.
+    for k in &keys[1..] {
+        let sv = signed_vote(k, 0, 1, VoteType::Prevote, Some(hash_x));
+        assert_eq!(engine.on_vote(sv), VoteOutcome::Accepted);
+    }
+    let pre = engine
+        .take_precommit()
+        .expect("node precommits on the round-1 polka");
+    assert_eq!(pre.block_hash, Some(hash_x));
+    for k in &keys[1..3] {
+        let sv = signed_vote(k, 0, 1, VoteType::Precommit, Some(hash_x));
+        assert_eq!(engine.on_vote(sv), VoteOutcome::Accepted);
+    }
+    let fin = engine.finalized().expect("height finalizes on X");
+    assert_eq!(fin.block.hash(), hash_x);
+
+    // No-body guard: a polka for a hash whose proposal this
+    // node never received is never prevoted — the valid
+    // value is a tally record, and only a locally validated
+    // body may be prevoted.
+    let (state, set, keys) = four_validator_pos_state();
+    let mut engine = Engine::new(DEV_CHAIN_ID, me, 0, set, Hash::zero(), None, NOW);
+    let proposer0 = engine.proposer_for(0).unwrap();
+    let unseen = build_block(&state, 0, proposer0, pubkey_of(&keys, proposer0), NOW);
+    let unseen_hash = unseen.hash();
+    engine
+        .precommit_timeout()
+        .expect("timeout burns the precommit");
+    for k in &keys[1..] {
+        let sv = signed_vote(k, 0, 0, VoteType::Prevote, Some(unseen_hash));
+        assert_eq!(engine.on_vote(sv), VoteOutcome::Accepted);
+    }
+    assert_eq!(engine.prevote_polka(0), Some(Some(unseen_hash)));
+    engine.advance_round();
+    assert!(
+        engine.take_prevote().is_none(),
+        "a hash known only from the tally is not prevoted"
+    );
+    let timeout = engine.prevote_timeout().expect("timeout prevote");
+    assert_eq!(timeout.block_hash, None);
 }

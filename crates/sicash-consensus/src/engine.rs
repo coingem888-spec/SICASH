@@ -562,6 +562,26 @@ pub struct Engine {
     validators: ValidatorSet,
     proposal: Option<Proposal>,
     locked: Option<LockedValue>,
+    /// The valid value (Tendermint's validValue/validRound,
+    /// ADR-125): the block hash that most recently reached a
+    /// prevote quorum (polka) in this node's local,
+    /// equivocation-excluded tally, with the round of that
+    /// polka. Updated at the single points where prevote
+    /// tallies mutate (`insert_current_round_vote`,
+    /// `record_own_vote`, `record_own_signed_vote`) via
+    /// `refresh_valid_value`; retained across rounds, cleared
+    /// by [`Engine::advance_height`]. ADR-014 deliberately
+    /// deferred the valid value, and the deferral livelocked
+    /// live Part K height 891 (2026-12-15): a polka formed,
+    /// one node's precommit was burned by `precommit_timeout`
+    /// before the polka was visible in its tally, and with no
+    /// record of the polka the unlocked node prevoted nil
+    /// against the locked majority for 118 rounds. The valid
+    /// value is derived ONLY from local tallies — never from
+    /// any proposer-claimed round — and it only ever steers
+    /// prevotes and re-proposals; finality still requires a
+    /// current-round precommit quorum.
+    valid_value: Option<(Hash, u32)>,
     prevotes: BTreeMap<u32, BTreeMap<Address, SignedVote>>,
     precommits: BTreeMap<u32, BTreeMap<Address, SignedVote>>,
     equivocated: BTreeSet<Address>,
@@ -687,6 +707,25 @@ pub struct Engine {
 /// faster round number, never a wrong block.
 pub const MAX_ROUND_JUMP: u32 = 64;
 
+/// Maximum round jump from a FULLY VALIDATED proposal
+/// (ADR-124). The 64-round cap above is right for votes —
+/// they are cheap to forge in bulk — but wrong for
+/// proposals: a proposal that passes full validation
+/// (evidence + block, including the PoW solution in PoW
+/// mode or the designated-proposer rule in PoS mode) has
+/// already paid the cost the cap exists to impose, and
+/// rejecting it strands a restarted engine whose peers
+/// advanced more than 64 rounds while it was down (live
+/// Part K stall at height 531, 2026-12-14: round gap 149,
+/// every valid proposal rejected, no finalization for
+/// 30+ minutes). The bound that remains is an absolute
+/// sanity ceiling: no honest restart gap approaches a
+/// million rounds (~23 days of continuous round churn),
+/// and the ceiling keeps a Byzantine proposer from
+/// dragging engines to `u32::MAX`, where rounds can no
+/// longer advance.
+pub const MAX_VALIDATED_ROUND_JUMP: u32 = 1_000_000;
+
 impl Engine {
     /// A new engine for `height` with the given validator set. The
     /// parent is the last finalized block (`None` height for the
@@ -708,6 +747,7 @@ impl Engine {
             validators,
             proposal: None,
             locked: None,
+            valid_value: None,
             prevotes: BTreeMap::new(),
             precommits: BTreeMap::new(),
             equivocated: BTreeSet::new(),
@@ -897,6 +937,73 @@ impl Engine {
         }
         self.resolve_proposal(locked.block_hash)
             .map(|p| &p.block)
+    }
+
+    /// The valid value (ADR-125): the block hash that most
+    /// recently reached a prevote quorum in this node's
+    /// local tally, with the round of that polka. `None`
+    /// until a polka is observed at this height. Derived
+    /// only from local equivocation-excluded tallies, never
+    /// from a proposer claim.
+    pub fn valid_value(&self) -> Option<(Hash, u32)> {
+        self.valid_value
+    }
+
+    /// The valid value's block body, when this node holds it
+    /// locally validated (slot, ADR-123 cache, or tie-break
+    /// fallback — see `resolve_proposal`). `None` when no
+    /// polka was observed, or when the polka'd block's
+    /// proposal never reached this node: a polka is a tally,
+    /// not a proposal, and the node never prevotes or
+    /// re-proposes a hash it cannot resolve to a validated
+    /// body.
+    pub fn valid_value_block(&self) -> Option<&Block> {
+        let (hash, _) = self.valid_value?;
+        self.resolve_proposal(hash).map(|p| &p.block)
+    }
+
+    /// The valid value's hash when it may be prevoted right
+    /// now (ADR-125): a polka was observed AND the block's
+    /// body is locally validated AND its timestamp passes
+    /// the Layer 2 future-drift policy against the local
+    /// clock (the same check the slot-candidate prevote
+    /// applies). `None` otherwise — in particular, a polka
+    /// for a hash whose body this node does not hold is
+    /// never prevoted.
+    pub fn prevotable_valid_value(&self) -> Option<Hash> {
+        let block = self.valid_value_block()?;
+        if is_too_far_in_future(block.header.timestamp, self.now) {
+            return None;
+        }
+        Some(block.hash())
+    }
+
+    /// The block this node should re-propose while the
+    /// height is undecided (ADR-125 proposer duty, extending
+    /// the Part F locked re-proposal): the valid value's
+    /// block when it is prevotable and dominates the lock —
+    /// no lock held, the lock is on the same block, or the
+    /// polka round is strictly above the lock round (the
+    /// same strict comparison the prevote unlock rule uses)
+    /// — and otherwise the locked block. `None` when neither
+    /// a prevotable valid value nor a locked block is held.
+    /// The node re-proposes this block promptly instead of a
+    /// freshly mined one, so the value the network already
+    /// polka'd becomes a live proposal again in every round.
+    pub fn repropose_block(&self) -> Option<&Block> {
+        if let Some(hash) = self.prevotable_valid_value() {
+            let (_, valid_round) = self.valid_value.expect("prevotable implies set");
+            let dominates = match &self.locked {
+                None => true,
+                Some(locked) => {
+                    hash == locked.block_hash || valid_round > locked.round
+                }
+            };
+            if dominates {
+                return self.valid_value_block();
+            }
+        }
+        self.locked_block()
     }
 
     /// Set the prevote fallback to `proposal` (Part F fix,
@@ -1154,6 +1261,35 @@ impl Engine {
         false
     }
 
+    /// Refresh the valid value after a prevote-tally mutation
+    /// at `round` (ADR-125): if the round's equivocation-
+    /// excluded tally now holds a polka for a block, record
+    /// `(hash, round)` as the valid value, keeping the
+    /// maximum polka round. A nil polka never sets the valid
+    /// value (it is a quorum for no block). Called from every
+    /// point where the prevote tally mutates —
+    /// `insert_current_round_vote` (live votes and buffered
+    /// replay, including the C6 own-vote restore path),
+    /// `record_own_vote`, and `record_own_signed_vote` — so
+    /// no polka can become visible locally without being
+    /// recorded. Equivocation detection only ever removes
+    /// counted power, so it cannot create a polka and needs
+    /// no refresh; a polka recorded here is not retracted if
+    /// a voter is later detected equivocating (the raw votes
+    /// existed, and finality still requires a current-round
+    /// precommit quorum in the excluded tally — the same
+    /// basis Tendermint's validValue rests on).
+    fn refresh_valid_value(&mut self, round: u32) {
+        if let Some(Some(hash)) = self.prevote_polka(round) {
+            let keep_max = self
+                .valid_value
+                .map_or(true, |(_, valid_round)| round >= valid_round);
+            if keep_max {
+                self.valid_value = Some((hash, round));
+            }
+        }
+    }
+
     /// Validate a proposal's attached double-sign evidence
     /// (ADR-015, ADR-027). Every evidence must be cryptographically
     /// valid (both votes verify and conflict), about this height or
@@ -1384,13 +1520,18 @@ impl Engine {
                 got: proposal.round,
             });
         }
-        // C2: cap the proposal round jump exactly like the vote
-        // path (`buffer_future_vote`): a proposal more than
-        // MAX_ROUND_JUMP rounds ahead is rejected, never jumped
-        // to. Without the cap one designated proposer (PoS) or
-        // miner (PoW) could drag every honest engine to round
-        // u32::MAX, where the round can never advance again.
-        if proposal.round > self.round.saturating_add(MAX_ROUND_JUMP) {
+        // ADR-124: the pre-validation ceiling is
+        // MAX_VALIDATED_ROUND_JUMP, not the 64-round vote
+        // cap. The jump path below fully validates the
+        // proposal (designated proposer in PoS mode,
+        // evidence, block incl. PoW) before jumping, so a
+        // far-round proposal that reaches the jump has paid
+        // the validation cost the 64 cap was proxying for.
+        // Rejecting it at 64 stranded restarted engines
+        // whose peers had advanced further (Part K height
+        // 531). The million-round ceiling still stops a
+        // drag to u32::MAX.
+        if proposal.round > self.round.saturating_add(MAX_VALIDATED_ROUND_JUMP) {
             return ProposalOutcome::Rejected(ProposalError::WrongRound {
                 expected: self.round,
                 got: proposal.round,
@@ -1504,6 +1645,13 @@ impl Engine {
                 .locked
                 .as_ref()
                 .map_or(false, |l| l.block_hash == hash)
+            // ADR-125: the valid value's body is one
+            // finalization may need (it is the block the
+            // network already polka'd) — cache it even at
+            // the cap, like the locked hash.
+            || self
+                .valid_value
+                .map_or(false, |(valid_hash, _)| valid_hash == hash)
             || self
                 .prevote_fallback
                 .as_ref()
@@ -1577,10 +1725,11 @@ impl Engine {
                 got: proposal.round,
             });
         }
-        // C2: the same MAX_ROUND_JUMP cap `on_proposal` enforces
-        // — a far-future-round proposal is not a trusted
-        // candidate either.
-        if proposal.round > self.round.saturating_add(MAX_ROUND_JUMP) {
+        // ADR-124: the same validated-jump ceiling
+        // `on_proposal` enforces — a proposal that passes
+        // the full validation below is a trusted candidate
+        // at any round up to the ceiling.
+        if proposal.round > self.round.saturating_add(MAX_VALIDATED_ROUND_JUMP) {
             return Err(ProposalError::WrongRound {
                 expected: self.round,
                 got: proposal.round,
@@ -1601,6 +1750,35 @@ impl Engine {
         self.validate_proposal_block(proposal, state, mode, true)
     }
 
+    /// Resume the round counter from the persisted
+    /// last-signed vote after a restart (ADR-124). The
+    /// node's restart guard refuses any vote behind the
+    /// persisted (height, round) order — correct for
+    /// double-sign safety — but a fresh engine starts at
+    /// round 0, so without this the node cannot vote at
+    /// all until its round counter climbs past the
+    /// persisted round on timeouts alone (live Part K
+    /// stall at height 531: persisted rounds ~394-512,
+    /// ~15 minutes of vote blackout after a coordinated
+    /// restart). Resuming the counter at the persisted
+    /// round makes the next castable vote exactly the
+    /// next legal one. Startup only: the engine must not
+    /// have cast or received votes yet. The caller records
+    /// the persisted vote right after (tally + lock
+    /// restore) via `record_own_signed_vote`.
+    pub fn resume_at_round(&mut self, round: u32) {
+        debug_assert!(
+            self.prevotes.is_empty()
+                && self.precommits.is_empty()
+                && self.proposal.is_none()
+                && self.finalized.is_none(),
+            "resume_at_round is a startup-only operation"
+        );
+        if round > self.round {
+            self.round = round;
+        }
+    }
+
     /// Move to a higher round, clearing per-round proposal and
     /// vote flags. Locks, vote history (needed for the polka
     /// checks), equivocation marks, and evidence are kept.
@@ -1610,8 +1788,8 @@ impl Engine {
     fn jump_to_round(&mut self, round: u32) {
         debug_assert!(round > self.round);
         debug_assert!(
-            round <= self.round.saturating_add(MAX_ROUND_JUMP),
-            "every jump path enforces the MAX_ROUND_JUMP cap (C2)"
+            round <= self.round.saturating_add(MAX_VALIDATED_ROUND_JUMP),
+            "every jump path enforces the MAX_VALIDATED_ROUND_JUMP ceiling (ADR-124)"
         );
         self.round = round;
         self.proposal = None;
@@ -1659,12 +1837,31 @@ impl Engine {
     }
 
     /// The prevote this node would cast, without recording it.
-    /// Lock rule (ADR-014) + Layer 2 future-drift policy (ADR-010):
-    /// - Locked on L: prevote L, unless a polka for the proposed
-    ///   block exists in a round strictly above the lock round.
-    /// - Not locked: prevote the proposal, unless its timestamp is
-    ///   more than 120s ahead of the local clock (then nil), or
-    ///   there is no proposal yet (then wait — `None`).
+    /// Lock rule (ADR-014) + valid value (ADR-125) + Layer 2
+    /// future-drift policy (ADR-010):
+    /// - Locked on L (lock round lr): prevote L, unless the
+    ///   valid value V is prevotable with a polka round
+    ///   strictly above lr (then prevote V — the unlock), or
+    ///   a polka for the proposed block exists in a round
+    ///   strictly above lr (the pre-ADR-125 slot-candidate
+    ///   exception, kept so behaviour is identical or
+    ///   stronger: a slotted candidate with a polka in
+    ///   (lr, now) is normally the valid value already, and
+    ///   the exception still covers the corner where the
+    ///   valid value's body is not held but the candidate's
+    ///   is). A polka at round == lr never unlocks.
+    /// - Not locked, valid value prevotable: prevote it,
+    ///   whether the slot is empty or holds a different
+    ///   block. The network already polka'd this value once;
+    ///   prevoting it again is what lets a later round form
+    ///   the precommit quorum the polka round missed (live
+    ///   Part K height 891: without this, an unlocked node
+    ///   whose precommit was burned by a timeout prevoted
+    ///   nil against the locked majority for 118 rounds).
+    /// - Not locked, no prevotable valid value: prevote the
+    ///   proposal, unless its timestamp is more than 120s
+    ///   ahead of the local clock (then nil), or there is no
+    ///   proposal yet (then wait — `None`).
     /// - Not locked, no proposal, but a prevote fallback is set
     ///   (Part F fix, complement: the frozen tie-break winner's
     ///   block retained from an earlier round): prevote the
@@ -1678,12 +1875,32 @@ impl Engine {
             if candidate == Some(locked.block_hash) {
                 return Some(Some(locked.block_hash));
             }
+            // ADR-125 unlock: a prevotable valid value whose
+            // polka round is strictly above the lock round
+            // releases the lock. The strict comparison is the
+            // safety rule — a polka at the lock round itself
+            // (vr == lr) must never unlock.
+            if let Some(valid) = self.prevotable_valid_value() {
+                let (_, valid_round) =
+                    self.valid_value.expect("prevotable implies set");
+                if valid != locked.block_hash && valid_round > locked.round {
+                    return Some(Some(valid));
+                }
+            }
             if let Some(c) = candidate {
                 if self.has_polka_between(c, locked.round, self.round) {
                     return Some(Some(c));
                 }
             }
             return Some(Some(locked.block_hash));
+        }
+        // ADR-125: an unlocked node prevotes the valid value
+        // over any slot candidate or fallback. The body must
+        // resolve locally and pass the future-timestamp
+        // check (`prevotable_valid_value`) — a hash known
+        // only from the tally is never prevoted.
+        if let Some(valid) = self.prevotable_valid_value() {
+            return Some(Some(valid));
         }
         match candidate {
             None => match &self.prevote_fallback {
@@ -1707,9 +1924,14 @@ impl Engine {
         }
     }
 
-    /// Force a nil prevote (round timeout): prevote the locked
-    /// value if locked, else nil. Returns `None` when the node
-    /// already prevoted this round.
+    /// Force a prevote (round timeout): prevote the locked
+    /// value if locked; else the valid value when it is
+    /// prevotable (ADR-125 — an unlocked node that holds a
+    /// polka'd block must not burn its prevote on nil just
+    /// because the round timed out before a re-proposal
+    /// arrived; that nil was half of the height-891 split);
+    /// else nil. Returns `None` when the node already
+    /// prevoted this round.
     pub fn prevote_timeout(&mut self) -> Option<Vote> {
         if self.finalized.is_some() || self.prevoted_round == Some(self.round) {
             return None;
@@ -1721,7 +1943,7 @@ impl Engine {
         }
         let choice = match &self.locked {
             Some(locked) => Some(locked.block_hash),
-            None => None,
+            None => self.prevotable_valid_value(),
         };
         self.prevoted_round = Some(self.round);
         let vote = Vote {
@@ -1813,6 +2035,12 @@ impl Engine {
             public_key: [0u8; 32],
         };
         round_votes.insert(vote.voter, placeholder);
+        // ADR-125: the node's own prevote counts in the tally
+        // the moment it is recorded — if it completes a
+        // polka, the valid value must record it now.
+        if vote.vote_type == VoteType::Prevote {
+            self.refresh_valid_value(vote.round);
+        }
     }
 
     /// Record the node's own vote, signed, in the tally. The
@@ -1886,6 +2114,13 @@ impl Engine {
                 .or_default()
                 .insert(vote.vote.voter, vote.clone());
             self.mark_own_voted(vote.vote.vote_type);
+            // ADR-125: a signed own prevote landing in the
+            // tally (the C6 restore path included) is a
+            // tally mutation like any other — refresh the
+            // valid value so a polka it completes is kept.
+            if vote.vote.vote_type == VoteType::Prevote {
+                self.refresh_valid_value(vote.vote.round);
+            }
         }
         if let Some(fin) = self.finalized.as_mut() {
             for sv in fin.precommits.iter_mut() {
@@ -2137,6 +2372,13 @@ impl Engine {
             return VoteOutcome::Duplicate;
         }
         round_votes.insert(vote.vote.voter, vote.clone());
+        // ADR-125: the prevote tally just mutated — record
+        // the polka if this vote completed one, so the valid
+        // value survives into later rounds even when this
+        // round's precommit was already burned by a timeout.
+        if vote.vote.vote_type == VoteType::Prevote {
+            self.refresh_valid_value(vote.vote.round);
+        }
         // C6: an own precommit for a block implies this node
         // locked on it when the vote was cast (see
         // `take_precommit`). Restoring the lock when the vote
@@ -2536,6 +2778,10 @@ impl Engine {
         self.validators = validators;
         self.proposal = None;
         self.locked = None;
+        // ADR-125: the valid value is per-height state — a
+        // polka at the old height says nothing about the
+        // new one.
+        self.valid_value = None;
         // The prevote fallback belongs to the old height's frozen
         // winner: clear it with the lock (Part F fix).
         self.prevote_fallback = None;
@@ -3576,6 +3822,42 @@ mod tests {
     }
 
     #[test]
+    fn resume_at_round_restores_the_persisted_vote_position() {
+        // ADR-124 (Part K height 531): a restarted engine
+        // must resume at the persisted vote's round, not 0 —
+        // the node's restart guard refuses votes behind the
+        // persisted round, so round 0 means a vote blackout
+        // until timeouts climb past it.
+        let (_state, set, keys) = four_validator_state();
+        let me = addr_of(0x11);
+        let mut engine = engine_for(set, me);
+        assert_eq!(engine.round(), 0);
+        // The persisted vote: our prevote at round 394.
+        let hash = Hash([0xAB; 32]);
+        let persisted = signed_vote(DEV_CHAIN_ID, &keys[0], 0, 394, VoteType::Prevote, Some(hash));
+        engine.resume_at_round(394);
+        assert_eq!(engine.round(), 394);
+        engine.record_own_signed_vote(persisted);
+        // The resumed vote is in the tally and the round is
+        // marked prevoted: no second prevote this round.
+        assert_eq!(
+            engine.prevote_tally(394),
+            vec![(Some(hash), 100), (None, 0)]
+        );
+        assert!(engine.take_prevote().is_none());
+        // Next round votes normally again.
+        engine.advance_round();
+        assert_eq!(engine.round(), 395);
+        let timeout = engine.prevote_timeout().expect("prevote after resume");
+        assert_eq!(timeout.round, 395);
+        // Resuming never moves the round backwards.
+        let (_state, set, _keys) = four_validator_state();
+        let mut engine = engine_for(set, me);
+        engine.resume_at_round(0);
+        assert_eq!(engine.round(), 0);
+    }
+
+    #[test]
     fn prevote_polka_reports_the_quorum_choice() {
         let (_state, set, keys) = four_validator_state();
         let me = addr_of(0x11);
@@ -4047,6 +4329,409 @@ mod tests {
             Some(hash_b),
             "a polka in a round above the lock round releases the lock"
         );
+    }
+
+    /// ADR-125 test setup: the height-891 shape at round 0.
+    /// The node prevotes X, its precommit is burned on nil by
+    /// `precommit_timeout` BEFORE the polka is visible, then
+    /// the polka for X forms in the tally. The node is
+    /// unlocked, holds X's validated body, and its one-shot
+    /// precommit for round 0 is spent. Returns the engine in
+    /// that state (still round 0).
+    fn burned_precommit_polka_engine() -> (State, Vec<SigningKey>, Engine, Hash) {
+        let (state, set, keys) = four_validator_state();
+        let me = addr_of(0x11);
+        let mut engine = engine_for(set, me);
+        let proposer0 = engine.proposer_for(0).unwrap();
+        let block_x = build_block(
+            &state,
+            0,
+            Hash::zero(),
+            proposer0,
+            pubkey_of(&keys, proposer0),
+            NOW,
+        );
+        let hash_x = block_x.hash();
+        assert_eq!(
+            engine.on_proposal(proposal(block_x, 0), &state),
+            ProposalOutcome::Accepted
+        );
+        let mine = engine.take_prevote().expect("node prevotes its proposal");
+        assert_eq!(mine.block_hash, Some(hash_x));
+        let burned = engine
+            .precommit_timeout()
+            .expect("timeout burns the precommit");
+        assert_eq!(burned.block_hash, None, "burned precommit is nil");
+        for k in &keys[1..] {
+            let sv = signed_vote(DEV_CHAIN_ID, k, 0, 0, VoteType::Prevote, Some(hash_x));
+            assert_eq!(engine.on_vote(sv), VoteOutcome::Accepted);
+        }
+        assert!(
+            engine.has_quorum(0, VoteType::Prevote, Some(hash_x)),
+            "polka for X formed at round 0"
+        );
+        assert!(
+            engine.take_precommit().is_none(),
+            "the round-0 precommit is already spent"
+        );
+        assert!(engine.locked.is_none(), "no lock without a precommit for X");
+        assert!(engine.finalized().is_none());
+        (state, keys, engine, hash_x)
+    }
+
+    #[test]
+    fn valid_value_prevoted_after_nil_precommit_burns_polka_round() {
+        // ADR-125 regression (live Part K height 891): a polka
+        // formed for X, but this node's precommit was burned
+        // on nil before the polka was visible, so it never
+        // locked. Next round, slot empty, it must prevote X
+        // from the valid value — pre-ADR-125 it waited here
+        // and prevoted nil on timeout, splitting against the
+        // locked majority for 118 rounds.
+        let (_state, keys, mut engine, hash_x) = burned_precommit_polka_engine();
+        engine.advance_round();
+        assert_eq!(engine.round(), 1);
+        assert!(!engine.has_proposal(), "slot is empty in round 1");
+        let prevote = engine
+            .take_prevote()
+            .expect("unlocked node prevotes the valid value");
+        assert_eq!(
+            prevote.block_hash,
+            Some(hash_x),
+            "valid value prevoted with an empty slot"
+        );
+        // The round-1 polka precommits X and finalizes with a
+        // precommit quorum (own + two peers = 300 >= 267).
+        for k in &keys[1..] {
+            let sv = signed_vote(DEV_CHAIN_ID, k, 0, 1, VoteType::Prevote, Some(hash_x));
+            assert_eq!(engine.on_vote(sv), VoteOutcome::Accepted);
+        }
+        let pre = engine
+            .take_precommit()
+            .expect("node precommits on the round-1 polka");
+        assert_eq!(pre.block_hash, Some(hash_x));
+        for k in &keys[1..3] {
+            let sv = signed_vote(DEV_CHAIN_ID, k, 0, 1, VoteType::Precommit, Some(hash_x));
+            assert_eq!(engine.on_vote(sv), VoteOutcome::Accepted);
+        }
+        let fin = engine.finalized().expect("height finalizes on X");
+        assert_eq!(fin.block.hash(), hash_x);
+    }
+
+    #[test]
+    fn valid_value_dominates_competing_slot_proposal() {
+        // ADR-125, 891 variant: the next round's slot holds a
+        // competing block B. The unlocked node still prevotes
+        // the valid value X — the network already polka'd X;
+        // prevoting B would re-split the round.
+        let (state, keys, mut engine, hash_x) = burned_precommit_polka_engine();
+        engine.advance_round();
+        let proposer1 = engine.proposer_for(1).unwrap();
+        let block_b = build_block(
+            &state,
+            0,
+            Hash::zero(),
+            proposer1,
+            pubkey_of(&keys, proposer1),
+            NOW + 1,
+        );
+        let hash_b = block_b.hash();
+        assert_ne!(hash_b, hash_x);
+        assert_eq!(
+            engine.on_proposal(proposal(block_b, 1), &state),
+            ProposalOutcome::Accepted
+        );
+        let prevote = engine
+            .take_prevote()
+            .expect("unlocked node prevotes the valid value");
+        assert_eq!(
+            prevote.block_hash,
+            Some(hash_x),
+            "valid value dominates the competing slot proposal"
+        );
+        for k in &keys[1..] {
+            let sv = signed_vote(DEV_CHAIN_ID, k, 0, 1, VoteType::Prevote, Some(hash_x));
+            assert_eq!(engine.on_vote(sv), VoteOutcome::Accepted);
+        }
+        let pre = engine
+            .take_precommit()
+            .expect("node precommits on the round-1 polka");
+        assert_eq!(pre.block_hash, Some(hash_x));
+        for k in &keys[1..3] {
+            let sv = signed_vote(DEV_CHAIN_ID, k, 0, 1, VoteType::Precommit, Some(hash_x));
+            assert_eq!(engine.on_vote(sv), VoteOutcome::Accepted);
+        }
+        let fin = engine.finalized().expect("height finalizes on X");
+        assert_eq!(fin.block.hash(), hash_x);
+    }
+
+    #[test]
+    fn valid_value_prevote_timeout_casts_valid_not_nil() {
+        // ADR-125: the timeout path is half of the 891 split
+        // (the unlocked node ran a round ahead and cast
+        // timeout nils). With a prevotable valid value held,
+        // `prevote_timeout` casts it instead of nil.
+        let (_state, keys, mut engine, hash_x) = burned_precommit_polka_engine();
+        engine.advance_round();
+        let timeout = engine
+            .prevote_timeout()
+            .expect("timeout prevote is cast");
+        assert_eq!(
+            timeout.block_hash,
+            Some(hash_x),
+            "timeout prevote is the valid value, not nil"
+        );
+        for k in &keys[1..] {
+            let sv = signed_vote(DEV_CHAIN_ID, k, 0, 1, VoteType::Prevote, Some(hash_x));
+            assert_eq!(engine.on_vote(sv), VoteOutcome::Accepted);
+        }
+        let pre = engine
+            .take_precommit()
+            .expect("node precommits on the round-1 polka");
+        assert_eq!(pre.block_hash, Some(hash_x));
+        for k in &keys[1..3] {
+            let sv = signed_vote(DEV_CHAIN_ID, k, 0, 1, VoteType::Precommit, Some(hash_x));
+            assert_eq!(engine.on_vote(sv), VoteOutcome::Accepted);
+        }
+        let fin = engine.finalized().expect("height finalizes on X");
+        assert_eq!(fin.block.hash(), hash_x);
+    }
+
+    #[test]
+    fn valid_value_unlock_requires_polka_round_strictly_above_lock_round() {
+        // ADR-125 safety twin: locked on L at round 0. A polka
+        // for X at round 0 (valid round == lock round) must
+        // NOT unlock — the strict comparison is the safety
+        // rule. A polka for X at round 1 (valid round > lock
+        // round) unlocks. The vr == lr state cannot arise
+        // from `take_precommit` (locking on L at round 0
+        // requires L's own polka at round 0, and one tally
+        // holds at most one quorum), so the lock is restored
+        // through the C6 own-precommit path instead: the
+        // node's own precommit for L, observed via gossip,
+        // while X's round-0 polka stands in the tally.
+        let (state, set, keys) = four_validator_state();
+        let me = addr_of(0x11);
+        let mut engine = engine_for(set, me);
+        let proposer0 = engine.proposer_for(0).unwrap();
+        let block_l = build_block(
+            &state,
+            0,
+            Hash::zero(),
+            proposer0,
+            pubkey_of(&keys, proposer0),
+            NOW,
+        );
+        let hash_l = block_l.hash();
+        let block_x = build_block(
+            &state,
+            0,
+            Hash::zero(),
+            proposer0,
+            pubkey_of(&keys, proposer0),
+            NOW + 1,
+        );
+        let hash_x = block_x.hash();
+        assert_ne!(hash_x, hash_l);
+        assert_eq!(
+            engine.on_proposal(proposal(block_l, 0), &state),
+            ProposalOutcome::Accepted
+        );
+        // X's body is validated and cached (ADR-123) even
+        // though the slot keeps L.
+        assert!(matches!(
+            engine.on_proposal(proposal(block_x, 0), &state),
+            ProposalOutcome::Rejected(ProposalError::DuplicateProposal { .. })
+        ));
+        // Own prevote goes to the slot block L; the three
+        // peers prevote X — a round-0 polka for X (300 >= 267).
+        let mine = engine.take_prevote().expect("node prevotes its proposal");
+        assert_eq!(mine.block_hash, Some(hash_l));
+        for k in &keys[1..] {
+            let sv = signed_vote(DEV_CHAIN_ID, k, 0, 0, VoteType::Prevote, Some(hash_x));
+            assert_eq!(engine.on_vote(sv), VoteOutcome::Accepted);
+        }
+        assert!(engine.has_quorum(0, VoteType::Prevote, Some(hash_x)));
+        // The node's own precommit for L (cast before a
+        // restart, received back via gossip) restores the
+        // lock on L at round 0 (C6).
+        let own_pre = signed_vote(
+            DEV_CHAIN_ID,
+            &keys[0],
+            0,
+            0,
+            VoteType::Precommit,
+            Some(hash_l),
+        );
+        assert_eq!(engine.on_vote(own_pre), VoteOutcome::Accepted);
+        let locked = engine.locked.as_ref().expect("C6 restore locks on L");
+        assert_eq!(locked.block_hash, hash_l);
+        assert_eq!(locked.round, 0);
+        // Round 1: valid round (0) == lock round (0) — the
+        // lock must hold.
+        engine.advance_round();
+        let prevote = engine.take_prevote().expect("locked node prevotes");
+        assert_eq!(
+            prevote.block_hash,
+            Some(hash_l),
+            "a polka at the lock round itself never unlocks"
+        );
+        // A polka for X at round 1 (valid round 1 > lock
+        // round 0) releases the lock.
+        for k in &keys[1..] {
+            let sv = signed_vote(DEV_CHAIN_ID, k, 0, 1, VoteType::Prevote, Some(hash_x));
+            assert_eq!(engine.on_vote(sv), VoteOutcome::Accepted);
+        }
+        assert!(engine.has_quorum(1, VoteType::Prevote, Some(hash_x)));
+        engine.advance_round();
+        let prevote = engine.take_prevote().expect("locked node prevotes");
+        assert_eq!(
+            prevote.block_hash,
+            Some(hash_x),
+            "a polka strictly above the lock round unlocks to the valid value"
+        );
+    }
+
+    #[test]
+    fn valid_value_without_local_body_is_never_prevoted() {
+        // ADR-125 no-body guard: a polka for a hash whose
+        // proposal this node never received must not become
+        // a prevote — the node never prevotes a hash known
+        // only from the tally. Once the body arrives, the
+        // same hash is prevoted normally.
+        let (state, set, keys) = four_validator_state();
+        let me = addr_of(0x11);
+        let mut engine = engine_for(set, me);
+        let proposer0 = engine.proposer_for(0).unwrap();
+        let block_x = build_block(
+            &state,
+            0,
+            Hash::zero(),
+            proposer0,
+            pubkey_of(&keys, proposer0),
+            NOW,
+        );
+        let hash_x = block_x.hash();
+        // Burn the precommit first so the coming polka cannot
+        // lock this node (the lock would mask the guard).
+        let burned = engine
+            .precommit_timeout()
+            .expect("timeout burns the precommit");
+        assert_eq!(burned.block_hash, None);
+        // The peers polka X; X's proposal never reaches us.
+        for k in &keys[1..] {
+            let sv = signed_vote(DEV_CHAIN_ID, k, 0, 0, VoteType::Prevote, Some(hash_x));
+            assert_eq!(engine.on_vote(sv), VoteOutcome::Accepted);
+        }
+        assert!(engine.has_quorum(0, VoteType::Prevote, Some(hash_x)));
+        assert!(engine.take_precommit().is_none());
+        assert!(engine.locked.is_none());
+        engine.advance_round();
+        assert!(
+            engine.take_prevote().is_none(),
+            "a hash known only from the tally is not prevoted"
+        );
+        let timeout = engine
+            .prevote_timeout()
+            .expect("timeout prevote is cast");
+        assert_eq!(
+            timeout.block_hash, None,
+            "timeout prevote stays nil without the body"
+        );
+        // The body arrives as a re-proposal: now X is
+        // prevoted.
+        engine.advance_round();
+        let proposer2 = engine.proposer_for(2).unwrap();
+        let reproposal = Proposal {
+            height: 0,
+            round: 2,
+            proposer: proposer2,
+            block: block_x,
+            evidence: vec![],
+        };
+        assert_eq!(
+            engine.on_proposal(reproposal, &state),
+            ProposalOutcome::Accepted
+        );
+        let prevote = engine.take_prevote().expect("node prevotes X");
+        assert_eq!(prevote.block_hash, Some(hash_x));
+    }
+
+    #[test]
+    fn valid_value_tracks_max_polka_round_and_clears_on_height() {
+        // ADR-125 API pins: the valid value records the
+        // maximum polka round, resolves its body, drives
+        // `repropose_block` dominance, and clears on height
+        // advance.
+        let (state, set, keys) = four_validator_state();
+        let set_next = set.clone();
+        let me = addr_of(0x11);
+        let mut engine = engine_for(set, me);
+        let proposer0 = engine.proposer_for(0).unwrap();
+        let block_x = build_block(
+            &state,
+            0,
+            Hash::zero(),
+            proposer0,
+            pubkey_of(&keys, proposer0),
+            NOW,
+        );
+        let hash_x = block_x.hash();
+        assert_eq!(engine.valid_value(), None);
+        assert_eq!(engine.valid_value_block(), None);
+        assert_eq!(engine.repropose_block(), None);
+        engine.on_proposal(proposal(block_x.clone(), 0), &state);
+        engine.take_prevote();
+        engine.precommit_timeout();
+        for k in &keys[1..] {
+            engine.on_vote(signed_vote(
+                DEV_CHAIN_ID,
+                k,
+                0,
+                0,
+                VoteType::Prevote,
+                Some(hash_x),
+            ));
+        }
+        assert_eq!(engine.valid_value(), Some((hash_x, 0)));
+        assert_eq!(engine.valid_value_block(), Some(&block_x));
+        assert_eq!(engine.prevotable_valid_value(), Some(hash_x));
+        assert_eq!(
+            engine.repropose_block().map(|b| b.hash()),
+            Some(hash_x),
+            "unlocked node re-proposes the valid value"
+        );
+        // A later polka raises the recorded round.
+        engine.advance_round();
+        engine.take_prevote();
+        for k in &keys[1..] {
+            engine.on_vote(signed_vote(
+                DEV_CHAIN_ID,
+                k,
+                0,
+                1,
+                VoteType::Prevote,
+                Some(hash_x),
+            ));
+        }
+        assert_eq!(engine.valid_value(), Some((hash_x, 1)));
+        // Finalize and advance: the valid value is per-height.
+        engine.take_precommit();
+        for k in &keys[1..3] {
+            engine.on_vote(signed_vote(
+                DEV_CHAIN_ID,
+                k,
+                0,
+                1,
+                VoteType::Precommit,
+                Some(hash_x),
+            ));
+        }
+        let fin = engine.finalized().expect("height finalizes").clone();
+        engine.advance_height(set_next, &fin.block.header);
+        assert_eq!(engine.valid_value(), None);
+        assert_eq!(engine.valid_value_block(), None);
+        assert_eq!(engine.repropose_block(), None);
     }
 
     #[test]

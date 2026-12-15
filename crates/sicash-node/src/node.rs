@@ -1181,6 +1181,22 @@ impl RealNode {
             miner_idle_since: None,
         };
         node.replay()?;
+        // ADR-124: resume the round counter from the
+        // persisted last-signed vote when it belongs to the
+        // replayed height. Without this the fresh engine
+        // sits at round 0 while the restart guard refuses
+        // every vote behind the persisted round — a vote
+        // blackout lasting until timeouts climb the counter
+        // past it (Part K height 531). Recording the
+        // persisted vote also restores its tally entry and
+        // lock, so the node rejoins the height exactly
+        // where it left it.
+        if let Some(prev) = node.last_signed_vote.clone() {
+            if prev.vote.height == node.engine.height() {
+                node.engine.resume_at_round(prev.vote.round);
+                node.engine.record_own_signed_vote(prev);
+            }
+        }
         // Phase 13: warm the engine's RandomX verifier for the
         // replayed height BEFORE the loop starts. The verifier's
         // cache init is slow (tens of seconds on this VM); built
@@ -1727,31 +1743,71 @@ impl RealNode {
                     // advances. When no block was retained at lock
                     // time (`locked_block` is None), this is a
                     // no-op and behaviour is unchanged.
-                    let mut proposed_locked = false;
-                    if let Some(locked_block) = self.engine.locked_block().cloned() {
+                    //
+                    // ADR-125: the re-proposal duty extends from
+                    // the locked block to the engine's
+                    // `repropose_block()` — the valid value's
+                    // block whenever a prevotable polka'd value
+                    // dominates the lock (including no lock at
+                    // all), else the locked block. Live Part K
+                    // height 891: the bootstrap never locked
+                    // (its precommit was burned by a timeout
+                    // before the polka was visible), so it had
+                    // no re-proposal duty and no memory of the
+                    // polka; it prevoted nil against the locked
+                    // majority for 118 rounds. An unlocked node
+                    // holding a polka'd block now re-proposes
+                    // it promptly every round, exactly like a
+                    // locked node, and the mined branch is
+                    // skipped while it holds one: proposing a
+                    // mined block against the valid value can
+                    // only re-split the round. The re-proposal
+                    // does not consult the tie-break stand-down
+                    // (it never did for the locked block): when
+                    // a valid value exists it dominates a
+                    // min-hash winner, because the network has
+                    // already polka'd it once.
+                    let mut proposed_repropose = false;
+                    if let Some(repropose_block) = self.engine.repropose_block().cloned() {
                         if !self.engine.has_proposal() {
                             let round = self.propose_round();
                             let height = self.engine.height();
                             if let Some(msg) =
-                                self.propose_block(locked_block.clone(), round)
+                                self.propose_block(repropose_block.clone(), round)
                             {
                                 self.tiebreak.note_candidate(
                                     height,
                                     round,
-                                    locked_block.hash(),
+                                    repropose_block.hash(),
                                 );
-                                eprintln!(
-                                    "locked re-propose height={height} round={round} block={}",
-                                    short_hash(&locked_block.hash())
-                                );
+                                let locked_hash = self
+                                    .engine
+                                    .locked_block()
+                                    .map(|b| b.hash());
+                                if locked_hash == Some(repropose_block.hash()) {
+                                    eprintln!(
+                                        "locked re-propose height={height} round={round} block={}",
+                                        short_hash(&repropose_block.hash())
+                                    );
+                                } else {
+                                    let valid_round = self
+                                        .engine
+                                        .valid_value()
+                                        .map(|(_, r)| r)
+                                        .unwrap_or(0);
+                                    eprintln!(
+                                        "valid-value re-propose height={height} round={round} block={} valid_round={valid_round}",
+                                        short_hash(&repropose_block.hash())
+                                    );
+                                }
                                 self.proposed_round = Some(round);
                                 out.push(msg);
-                                proposed_locked = true;
+                                proposed_repropose = true;
                             }
                         }
                     }
                     let skip_mined =
-                        proposed_locked || self.engine.locked_block().is_some();
+                        proposed_repropose || self.engine.repropose_block().is_some();
                     if let Some(sol) = self
                         .pending_solution
                         .filter(|_| !skip_mined)
@@ -1863,14 +1919,56 @@ impl RealNode {
                     }
                 }
                 ChainMode::Pos => {
-                    // PoS mode: the existing designated-proposer
-                    // path, unchanged.
+                    // PoS mode: the designated proposer proposes.
+                    // ADR-125: when the engine holds a
+                    // re-proposable value (a prevotable valid
+                    // value dominating the lock, else the
+                    // locked block), the designated proposer
+                    // re-proposes THAT block instead of
+                    // building a fresh one — Tendermint's
+                    // valid-value proposer rule. No validation
+                    // change is needed: `validate_proposal_block`
+                    // deliberately does not require the block
+                    // header's proposer to match the proposal's
+                    // proposer (the header records who built
+                    // the block; the proposal records who
+                    // re-proposes it this round), and the
+                    // designated-proposer check in
+                    // `on_proposal` is satisfied because this
+                    // node IS the designated proposer. Skipped
+                    // when the engine already holds a proposal
+                    // this round (a re-proposal would be a
+                    // duplicate); if the re-proposal is
+                    // rejected for any reason, fall back to a
+                    // freshly built block so the round still
+                    // gets a proposal.
                     if self.engine.proposer_for(self.engine.round()) == Some(self.my_address) {
                         let round = self.engine.round();
-                        let block = self.build_block(now);
-                        if let Some(msg) = self.propose_block(block, round) {
-                            self.proposed_round = Some(round);
-                            out.push(msg);
+                        let mut proposed = false;
+                        if !self.engine.has_proposal() {
+                            if let Some(repropose_block) =
+                                self.engine.repropose_block().cloned()
+                            {
+                                if let Some(msg) =
+                                    self.propose_block(repropose_block.clone(), round)
+                                {
+                                    eprintln!(
+                                        "pos re-propose height={} round={round} block={}",
+                                        self.engine.height(),
+                                        short_hash(&repropose_block.hash())
+                                    );
+                                    self.proposed_round = Some(round);
+                                    out.push(msg);
+                                    proposed = true;
+                                }
+                            }
+                        }
+                        if !proposed {
+                            let block = self.build_block(now);
+                            if let Some(msg) = self.propose_block(block, round) {
+                                self.proposed_round = Some(round);
+                                out.push(msg);
+                            }
                         }
                     }
                 }
@@ -1884,6 +1982,17 @@ impl RealNode {
         // fallback is cleared, so the engine waits as before.
         // The fallback never feeds the first-seen decision — only
         // `prevote_choice` consults it.
+        //
+        // ADR-125: the tie-break yields to a prevotable valid
+        // value. The engine already prevotes the valid value
+        // ahead of the fallback, so clearing the fallback here
+        // changes no prevote; it keeps the node's retained
+        // winner from masquerading as the value to converge
+        // on when the network has already polka'd a different
+        // block (the min-hash winner is a tie-break heuristic,
+        // the polka is evidence). A valid value whose body is
+        // NOT held does not displace the fallback: the winner
+        // is still the best convergence target available.
         {
             let height = self.engine.height();
             let winner = self.tiebreak.winner_for(height);
@@ -1891,8 +2000,10 @@ impl RealNode {
                 winner.map_or(false, |w| p.block.hash() == w) && p.height == height
             });
             match retained {
-                Some(prop) => self.engine.set_prevote_fallback(prop),
-                None => self.engine.clear_prevote_fallback(),
+                Some(prop) if self.engine.prevotable_valid_value().is_none() => {
+                    self.engine.set_prevote_fallback(prop)
+                }
+                _ => self.engine.clear_prevote_fallback(),
             }
         }
         // Prevote. The persisted-vote guard (audit R1) is
@@ -3610,6 +3721,87 @@ mod tests {
         }
     }
 
+    #[test]
+    fn reopen_resumes_round_from_persisted_vote() {
+        // ADR-124 (Part K height 531): after a restart the
+        // engine must resume at the persisted vote's round.
+        // A fresh engine at round 0 combined with the R1
+        // behind-refusal is a vote blackout until timeouts
+        // climb past the persisted round.
+        let (dirs, mut nodes, keys) = three_test_nodes("adr124resume");
+        let dir = dirs[0].clone();
+        let me = nodes[0].my_address;
+        let height = nodes[0].engine.height();
+        let persisted = SignedVote::sign(
+            nodes[0].chain_id,
+            Vote {
+                voter: me,
+                height,
+                round: 394,
+                vote_type: VoteType::Prevote,
+                block_hash: Some(Hash([0xAA; 32])),
+            },
+            &keys[0],
+        );
+        crate::store::save_last_vote(&dir, &persisted).unwrap();
+        // Restart: drop the node (releases the datadir lock)
+        // and reopen the same datadir.
+        let _ = nodes.remove(0);
+        let cfg = Config {
+            chain_id: 0x5349_4341_5348_0099u64,
+            listen_addr: format!("127.0.0.1:{}", free_port()),
+            key_file: "node_key".to_string(),
+            bootstrap: vec![],
+            rpc_addr: format!("127.0.0.1:{}", free_port()),
+            rpc_socket: None,
+            advertise_addr: None,
+        };
+        let mut reopened = RealNode::open(
+            dir.clone(),
+            &cfg,
+            keys[0].clone(),
+            vec![],
+            None,
+            Some(60),
+            cfg.rpc_addr.clone(),
+            None,
+            false,
+            false,
+        )
+        .expect("node reopens");
+        assert_eq!(
+            reopened.engine.round(),
+            394,
+            "engine must resume at the persisted round"
+        );
+        // The next legal vote signs immediately — no blackout.
+        let next = Vote {
+            voter: me,
+            height,
+            round: 395,
+            vote_type: VoteType::Prevote,
+            block_hash: Some(Hash([0xBB; 32])),
+        };
+        assert!(
+            matches!(reopened.emit_vote(next), Some(WireMessage::Vote(_))),
+            "vote after the resumed round must sign"
+        );
+        // Behind-refusal is intact.
+        let behind = Vote {
+            voter: me,
+            height,
+            round: 393,
+            vote_type: VoteType::Prevote,
+            block_hash: Some(Hash([0xBB; 32])),
+        };
+        assert!(reopened.emit_vote(behind).is_none());
+        drop(reopened);
+        drop(nodes);
+        for d in &dirs {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
     /// One pump tick over `nodes`: run every node's act(),
     /// deliver every outgoing message to the other nodes via
     /// handle_inbound, and apply finality after each step.
@@ -5266,6 +5458,216 @@ mod tests {
             fin.block.hash(),
             own_hash,
             "finalized block is the locked block, not a fresh mined block"
+        );
+        drop(node);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unlocked_node_reproposes_valid_value_and_finalizes() {
+        // ADR-125, end to end on a real node: the height-891
+        // shape. The peer's block X is polka'd at round 1,
+        // but this node's precommit was burned on nil before
+        // the polka was visible, so it never locks. Round 1
+        // ends WITH a polka, so no tie-break freeze forms
+        // (exactly the live shape — the freeze requires a
+        // no-polka round). At round 2 the unlocked node must
+        // re-propose X from its valid value and prevote it;
+        // the peer's prevote + precommit then finalize X.
+        //
+        // NEUTER (repo discipline): with the valid-value
+        // re-proposal forced off (reverting `act()` to the
+        // locked block only), this test FAILS on the "round
+        // 2 must re-propose the valid value" assertion — the
+        // unlocked node proposes nothing (its mined block
+        // was dropped on the round-1 duplicate rejection)
+        // and prevotes nil on timeout: the 891 split.
+        let silent_key = SigningKey::from_bytes(&[0x78; 32]);
+        let silent_pubkey = silent_key.verifying_key().to_bytes();
+        let silent_address = Address::from_pubkey(&silent_pubkey);
+        let mut params = GenesisParams::decided();
+        params.epoch_length_blocks = 20;
+        let (dir, cfg, key) = test_node_dir("validvaluerepropose", 10, params);
+        let genesis_text = crate::genesis::render_genesis(
+            cfg.chain_id,
+            &[
+                (test_address(), Amount(1_000_000)),
+                (silent_address, Amount(1_000_000)),
+            ],
+            &[(test_pubkey(), Amount(10)), (silent_pubkey, Amount(10))],
+            &params,
+        );
+        std::fs::write(dir.join("genesis.txt"), genesis_text)
+            .expect("write two-validator genesis");
+        let mut node = open_test_node(&dir, &cfg, key.clone(), None, true);
+        assert_eq!(node.engine.height(), 0);
+        node.engine.set_now(unix_now());
+        let peer = PeerId([0x09; 32]);
+        let peer_vote = |round: u32, vote_type: VoteType, hash: Option<Hash>| {
+            let vote = Vote {
+                voter: silent_address,
+                height: 0,
+                round,
+                vote_type,
+                block_hash: hash,
+            };
+            SignedVote::sign(cfg.chain_id, vote, &silent_key)
+        };
+
+        // 1. Solve job 0 and propose our own block A at round
+        // 0 (also gives us a valid job to build the peer's
+        // competing block X from, as in the standdown test).
+        assert!(node.maybe_prepare_mining_job(unix_now()));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let own_hash = loop {
+            let out = node.act();
+            if let Some(p) = out.iter().find_map(|m| match m {
+                WireMessage::Proposal(p) => Some(p),
+                _ => None,
+            }) {
+                break p.block.hash();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "own block must be proposed at round 0"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        let job = node.mining_job.clone().expect("job lives: proposal accepted");
+        let sol = node.pending_solution.expect("solution pending: proposal accepted");
+        let mut peer_block = node
+            .build_block_from_job(&job, sol.nonce)
+            .expect("solved block rebuilds");
+        peer_block.header.nonce = sol.nonce.wrapping_add(1);
+        let peer_hash = peer_block.hash();
+        assert_ne!(peer_hash, own_hash);
+
+        // Round 0 ends: only our candidate was in play, so
+        // no freeze forms.
+        node.force_round_end();
+        assert_eq!(node.engine.round(), 1);
+        assert_eq!(node.tiebreak.winner_for(0), None);
+
+        // 2. Round 1: the peer's block X wins the slot; we
+        // prevote it. Then the precommit timeout burns our
+        // round-1 precommit on nil BEFORE the peer's prevote
+        // makes the polka visible (the live race). The
+        // engine-level timeout stands in for the node's
+        // round timer firing in that window; the fake peer
+        // never reads our votes, so nothing is broadcast.
+        node.handle_inbound(Inbound {
+            from: peer,
+            msg: WireMessage::Proposal(Proposal {
+                height: 0,
+                round: 1,
+                proposer: silent_address,
+                block: peer_block,
+                evidence: vec![],
+            }),
+        })
+        .expect("peer proposal handling must not error");
+        let out = node.act();
+        assert!(
+            out.iter().any(|m| matches!(m, WireMessage::Vote(sv)
+                if sv.vote.vote_type == VoteType::Prevote
+                    && sv.vote.block_hash == Some(peer_hash))),
+            "node prevotes the peer's block at round 1"
+        );
+        let burned = node
+            .engine
+            .precommit_timeout()
+            .expect("timeout burns the precommit");
+        assert_eq!(burned.block_hash, None);
+        node.handle_inbound(Inbound {
+            from: peer,
+            msg: WireMessage::Vote(peer_vote(1, VoteType::Prevote, Some(peer_hash))),
+        })
+        .expect("peer prevote handling must not error");
+        assert_eq!(
+            node.engine.prevote_polka(1),
+            Some(Some(peer_hash)),
+            "polka for X formed at round 1"
+        );
+        assert!(
+            node.engine.locked_block().is_none(),
+            "burned precommit means no lock"
+        );
+        assert_eq!(
+            node.engine.valid_value(),
+            Some((peer_hash, 1)),
+            "the polka is recorded as the valid value"
+        );
+        // Round 1 ends WITH a polka: still no freeze.
+        node.force_round_end();
+        assert_eq!(node.engine.round(), 2);
+        assert_eq!(node.tiebreak.winner_for(0), None);
+
+        // 3. Round 2: the unlocked node re-proposes X from
+        // its valid value (promptly, like a locked
+        // re-proposal) and prevotes it.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut saw_reproposal = false;
+        let mut saw_prevote = false;
+        loop {
+            let out = node.act();
+            if out.iter().any(|m| matches!(m, WireMessage::Proposal(p)
+                if p.block.hash() == peer_hash))
+            {
+                saw_reproposal = true;
+            }
+            if out.iter().any(|m| matches!(m, WireMessage::Vote(sv)
+                if sv.vote.vote_type == VoteType::Prevote
+                    && sv.vote.block_hash == Some(peer_hash)))
+            {
+                saw_prevote = true;
+            }
+            if saw_reproposal && saw_prevote {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "round 2 must re-propose and prevote the valid value"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(saw_reproposal && saw_prevote);
+
+        // 4. The peer prevotes + precommits X at round 2;
+        // our precommit completes the quorum and X
+        // finalizes.
+        node.handle_inbound(Inbound {
+            from: peer,
+            msg: WireMessage::Vote(peer_vote(2, VoteType::Prevote, Some(peer_hash))),
+        })
+        .expect("peer prevote handling must not error");
+        node.handle_inbound(Inbound {
+            from: peer,
+            msg: WireMessage::Vote(peer_vote(2, VoteType::Precommit, Some(peer_hash))),
+        })
+        .expect("peer precommit handling must not error");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let out = node.act();
+            if out.iter().any(|m| matches!(m, WireMessage::Vote(sv)
+                if sv.vote.vote_type == VoteType::Precommit
+                    && sv.vote.block_hash == Some(peer_hash)))
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "node must precommit X once the peer prevotes it"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let fin = node
+            .engine
+            .finalized()
+            .expect("height must finalize on the valid value");
+        assert_eq!(
+            fin.block.hash(),
+            peer_hash,
+            "finalized block is the polka'd valid value"
         );
         drop(node);
         let _ = std::fs::remove_dir_all(&dir);
