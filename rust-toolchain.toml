@@ -1,0 +1,8 @@
+# SICASH pins its exact toolchain so builds are reproducible across
+# machines (ADR-126). rustup reads this file in any checkout and
+# selects (installing if needed) exactly this rustc/cargo version.
+# `rust-version` in Cargo.toml alone only sets a minimum — 1.100.1
+# satisfies it but produces a different binary than 1.100.0.
+[toolchain]
+channel = "1.100.0"
+components = ["rustfmt", "clippy"]

@@ -12,9 +12,12 @@ send anything of value to any testnet address.
 
 ## 0. What you need
 
-- A machine with Rust stable **1.100.0** (the `rust-version`
-  pinned in `Cargo.toml`; newer toolchains are untested) and
-  `cargo` on `PATH`.
+- A machine with Rust via **rustup**. The repo pins its exact
+  toolchain in `rust-toolchain.toml` (rustc **1.100.0**); rustup
+  selects — and installs if needed — exactly that version inside
+  the checkout. (A different patch version such as 1.100.1 still
+  builds a correct node, but a different binary; see the build
+  verification note in §1.)
 - `git`, `python3` (only for the address helper in the scripts;
   the node itself needs neither).
 - One TCP port you can listen on (default **9333**) and, for
@@ -32,6 +35,20 @@ git clone https://github.com/coingem888-spec/SICASH sicash
 cd sicash
 cargo build --release --bin sicash-node
 ```
+
+**Verifying your build.** A plain `cargo build` produces a
+correct node whose SHA256 depends on your exact toolchain patch
+version and checkout path (rustc embeds paths in panic
+locations), so binary-SHA equality across machines is *not* the
+check. Verify by source identity instead: `git rev-parse HEAD`
+must be the announced commit, the tracked tree must be clean,
+and `git hash-object` on any file must match the blob SHA
+GitHub shows for it at that commit. For the stronger,
+byte-identical guarantee, run `scripts/reproducible-build.sh`:
+it builds the release binary twice from two different checkout
+paths with canonical path remapping under the pinned toolchain
+(ADR-126) — any machine running it at the same commit gets the
+same SHA256.
 
 The launch operator publishes, with the genesis announcement:
 
