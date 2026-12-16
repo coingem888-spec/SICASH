@@ -568,7 +568,10 @@ pub struct Engine {
     /// equivocation-excluded tally, with the round of that
     /// polka. Updated at the single points where prevote
     /// tallies mutate (`insert_current_round_vote`,
-    /// `record_own_vote`, `record_own_signed_vote`) via
+    /// `insert_past_round_prevote` — ADR-127 retained
+    /// evidence, so a polka observed late still records
+    /// with its true round — `record_own_vote`, and
+    /// `record_own_signed_vote`) via
     /// `refresh_valid_value`; retained across rounds, cleared
     /// by [`Engine::advance_height`]. ADR-014 deliberately
     /// deferred the valid value, and the deferral livelocked
@@ -689,8 +692,10 @@ pub struct Engine {
     /// key — a second, conflicting vote from the same voter is
     /// double-sign evidence (same path as a live conflict).
     /// Replayed when the engine reaches the vote's round (via
-    /// `jump_to_round` or `advance_round`); dropped when the
-    /// engine jumps past it, and cleared on height advance.
+    /// `jump_to_round` or `advance_round`); a prevote the
+    /// engine jumps past is retained as past-round evidence
+    /// (ADR-127), other left-behind votes are dropped; the
+    /// buffer is cleared on height advance.
     /// Bounded: only rounds up to `own + MAX_ROUND_JUMP` are
     /// buffered (see `on_vote_inner`).
     buffered_votes: BTreeMap<(u32, Address, VoteType), SignedVote>,
@@ -706,6 +711,26 @@ pub struct Engine {
 /// carry no safety, only liveness, so the cost of a jump is a
 /// faster round number, never a wrong block.
 pub const MAX_ROUND_JUMP: u32 = 64;
+
+/// Maximum rounds behind the current round from which
+/// prevote evidence is still admitted (ADR-127). A prevote
+/// for a round in `[current - MAX_PAST_ROUND_EVIDENCE,
+/// current)` is inserted into that round's retained tally
+/// and refreshes the valid value, instead of being
+/// rejected `WrongRound`; a proposal in the same window
+/// is fully validated and cached (ADR-123 cache) without
+/// touching the slot or the round. The window mirrors
+/// `MAX_ROUND_JUMP`: the engine already tolerates 64
+/// rounds of forward divergence by buffering, so 64
+/// rounds of backward evidence retention is the symmetric
+/// bound — it caps the late-admission surface at 65
+/// rounds × validators votes per height, and honest
+/// divergence beyond it is partition/sync territory, not
+/// evidence territory (live Part K height 1864 diverged
+/// by a handful of rounds). Past-round PRECOMMITS are
+/// never admitted: finality still requires a
+/// current-round precommit quorum.
+pub const MAX_PAST_ROUND_EVIDENCE: u32 = 64;
 
 /// Maximum round jump from a FULLY VALIDATED proposal
 /// (ADR-124). The 64-round cap above is right for votes —
@@ -1267,10 +1292,16 @@ impl Engine {
     /// `(hash, round)` as the valid value, keeping the
     /// maximum polka round. A nil polka never sets the valid
     /// value (it is a quorum for no block). Called from every
-    /// point where the prevote tally mutates —
+    /// point where a prevote tally mutates —
     /// `insert_current_round_vote` (live votes and buffered
     /// replay, including the C6 own-vote restore path),
-    /// `record_own_vote`, and `record_own_signed_vote` — so
+    /// `insert_past_round_prevote` (ADR-127: retained
+    /// past-round evidence — the round need not be the
+    /// current one; a polka completed late records with
+    /// its true, past round, and the max-round keeping
+    /// means an older polka can never displace a newer
+    /// valid value), `record_own_vote`, and
+    /// `record_own_signed_vote` — so
     /// no polka can become visible locally without being
     /// recorded. Equivocation detection only ever removes
     /// counted power, so it cannot create a polka and needs
@@ -1495,8 +1526,11 @@ impl Engine {
 
     /// Handle a proposal. The first valid proposal for a round
     /// wins; a valid proposal for a *higher* round moves the engine
-    /// to that round first. A proposal for a lower round, or from
-    /// the wrong proposer, or with an invalid block, is rejected.
+    /// to that round first. A proposal for a lower round within
+    /// the evidence window is validated and cached without
+    /// competing (ADR-127, outcome still `WrongRound`); below
+    /// the window, from the wrong proposer, or with an invalid
+    /// block, it is rejected outright.
     ///
     /// Phase 13 (contract §5): in PoW mode at this height the
     /// designated-proposer check is SKIPPED (all rounds — a
@@ -1515,6 +1549,56 @@ impl Engine {
             });
         }
         if proposal.round < self.round {
+            // ADR-127: a past-round proposal within the
+            // evidence window is validated and cached
+            // WITHOUT touching the slot or the round, so a
+            // valid value learned from past-round prevote
+            // evidence can resolve its body locally (the
+            // no-body guard would otherwise block the
+            // prevote forever — live Part K height 1864,
+            // where the ahead node's copy of the polka'd
+            // block died here unvalidated). The outcome
+            // stays WrongRound, exactly as before this
+            // path existed: like ADR-123's
+            // DuplicateProposal, the body is retained but
+            // the proposal does not compete for the
+            // current round, is not a tie-break candidate,
+            // and moves nothing. Validation is the full
+            // live-admission validation (designated
+            // proposer for the proposal's own round in
+            // PoS mode, evidence, block incl. PoW and the
+            // C9 future bound), so only bodies a
+            // current-round proposal would have needed
+            // ever enter the cache.
+            if proposal.round
+                < self.round.saturating_sub(MAX_PAST_ROUND_EVIDENCE)
+            {
+                return ProposalOutcome::Rejected(ProposalError::WrongRound {
+                    expected: self.round,
+                    got: proposal.round,
+                });
+            }
+            let mode = Self::mode_for_height(state, proposal.height);
+            if mode.is_pos()
+                && self.proposer_for(proposal.round) != Some(proposal.proposer)
+            {
+                return ProposalOutcome::Rejected(ProposalError::WrongProposer {
+                    expected: self
+                        .proposer_for(proposal.round)
+                        .unwrap_or(Address([0u8; 32])),
+                    got: proposal.proposer,
+                });
+            }
+            if let Err(e) = self.validate_evidence(&proposal.evidence, proposal.height) {
+                return ProposalOutcome::Rejected(e);
+            }
+            if let Err(e) = self.validate_proposal_block(&proposal, state, mode, true) {
+                return ProposalOutcome::Rejected(e);
+            }
+            self.cache_proposal(&proposal);
+            // A precommit quorum for this hash may already
+            // be pending on exactly this body (ADR-123).
+            self.maybe_finalize_pending();
             return ProposalOutcome::Rejected(ProposalError::WrongRound {
                 expected: self.round,
                 got: proposal.round,
@@ -1783,8 +1867,9 @@ impl Engine {
     /// vote flags. Locks, vote history (needed for the polka
     /// checks), equivocation marks, and evidence are kept.
     /// Buffered votes for the new round are replayed into the
-    /// live tally (ADR-111); buffered votes for rounds left
-    /// behind are dropped — the engine never revisits them.
+    /// live tally (ADR-111); buffered prevotes for rounds
+    /// left behind are retained as past-round evidence
+    /// (ADR-127), other left-behind votes are dropped.
     fn jump_to_round(&mut self, round: u32) {
         debug_assert!(round > self.round);
         debug_assert!(
@@ -2269,8 +2354,12 @@ impl Engine {
     /// Handle an incoming signed vote. Verifies the signature and
     /// set membership, records the vote (deduplicating by voter),
     /// detects double-signs, and checks whether a quorum was
-    /// reached. A vote for a different height or round is
-    /// rejected (round jumps happen on proposals, not on votes).
+    /// reached. A vote for a different height is rejected;
+    /// a future-round vote is buffered (ADR-111); a
+    /// past-round PREVOTE within the evidence window is
+    /// retained as polka evidence (ADR-127); any other
+    /// round mismatch is rejected (round jumps happen on
+    /// proposals and buffered-power, not on single votes).
     pub fn on_vote(&mut self, vote: SignedVote) -> VoteOutcome {
         // §4 L4 (the key one): every incoming vote is logged
         // with its outcome and the running tally, so a lost race
@@ -2305,13 +2394,80 @@ impl Engine {
             // instead of dropping it as WrongRound.
             return self.buffer_future_vote(vote);
         }
-        if vote.vote.round != self.round {
+        if vote.vote.round < self.round {
+            // ADR-127: a past-round prevote within the
+            // evidence window is polka evidence, not
+            // garbage. A node running ahead in rounds used
+            // to reject these as WrongRound, so its tally
+            // never showed polkas slower nodes observed,
+            // valid_value was never recorded, and it
+            // nil-prevoted against a locked majority
+            // (live Part K height 1864). Past-round
+            // precommits stay rejected: finality requires
+            // a current-round precommit quorum.
+            if vote.vote.vote_type == VoteType::Prevote
+                && vote.vote.round
+                    >= self.round.saturating_sub(MAX_PAST_ROUND_EVIDENCE)
+            {
+                return self.insert_past_round_prevote(vote);
+            }
             return VoteOutcome::Rejected(VoteRejectReason::WrongRound {
                 expected: self.round,
                 got: vote.vote.round,
             });
         }
         self.insert_current_round_vote(vote)
+    }
+
+    /// Record a PREVOTE for a past round of the current
+    /// height as retained polka evidence (ADR-127). The
+    /// vote joins that round's tally — the per-round
+    /// tables are kept for the whole height, so the tally
+    /// is the same one `has_polka_between` and the
+    /// round-end log already read — and refreshes the
+    /// valid value, so a polka this node was too far ahead
+    /// to observe live is still recorded with its true
+    /// round. Dedup and double-sign handling match the
+    /// live path exactly (a conflicting past-round prevote
+    /// is the same evidence, and the voter is excluded
+    /// height-wide, ADR-013). Deliberately NOT done here:
+    /// no current-round tally or precommit decision is
+    /// touched, no finalization is triggered, and the
+    /// own-voted flags are not marked (they are
+    /// current-round state; a past-round vote says
+    /// nothing about whether this node has voted in the
+    /// current round). The caller must have verified the
+    /// signature, membership, height, and window already
+    /// (`on_vote_inner`, or buffer time for replayed
+    /// votes).
+    fn insert_past_round_prevote(&mut self, vote: SignedVote) -> VoteOutcome {
+        debug_assert!(vote.vote.round < self.round);
+        debug_assert_eq!(vote.vote.vote_type, VoteType::Prevote);
+        debug_assert!(
+            vote.vote.round >= self.round.saturating_sub(MAX_PAST_ROUND_EVIDENCE),
+            "past-round evidence admission enforces the ADR-127 window"
+        );
+        let round_votes = self.prevotes.entry(vote.vote.round).or_default();
+        if let Some(existing) = round_votes.get(&vote.vote.voter) {
+            if votes_conflict(&existing.vote, &vote.vote) {
+                let evidence = DoubleSignEvidence {
+                    first: existing.clone(),
+                    second: vote,
+                };
+                self.equivocated.insert(evidence.first.vote.voter);
+                if !self.evidence.iter().any(|e| e.key() == evidence.key()) {
+                    self.evidence.push(evidence.clone());
+                }
+                return VoteOutcome::DoubleSign(evidence);
+            }
+            return VoteOutcome::Duplicate;
+        }
+        round_votes.insert(vote.vote.voter, vote.clone());
+        // ADR-127: the retained tally just mutated — if
+        // this vote completed a polka in its round, record
+        // it as the valid value with that round.
+        self.refresh_valid_value(vote.vote.round);
+        VoteOutcome::Accepted
     }
 
     /// Record a vote for the CURRENT round in the tally
@@ -2473,21 +2629,35 @@ impl Engine {
         VoteOutcome::Buffered
     }
 
-    /// Drop buffered votes for rounds the engine has left
-    /// behind, and replay the ones for the current round into
-    /// the live tally (ADR-111). Called after every round
-    /// change (`jump_to_round`, `advance_round`): a vote whose
-    /// round has arrived is a live vote now, and a vote for a
-    /// round the engine jumped past can never arrive.
+    /// Replay buffered votes whose round has arrived into
+    /// the live tally (ADR-111), retain buffered prevotes
+    /// the engine jumped past as past-round evidence
+    /// (ADR-127), and drop the rest. Called after every
+    /// round change (`jump_to_round`, `advance_round`): a
+    /// vote whose round has arrived is a live vote now; a
+    /// prevote for a round the engine jumped past is the
+    /// same polka evidence a late arrival would be, and
+    /// dropping it lost the polka exactly as the
+    /// WrongRound rejection did (ADR-127). Buffered
+    /// precommits for left-behind rounds are still
+    /// dropped — finality requires a current-round
+    /// precommit quorum.
     fn replay_buffered_votes(&mut self) {
         let round = self.round;
-        let due: Vec<SignedVote> = self
-            .buffered_votes
-            .iter()
-            .filter(|((r, _, _), _)| *r == round)
-            .map(|(_, sv)| sv.clone())
-            .collect();
+        let floor = round.saturating_sub(MAX_PAST_ROUND_EVIDENCE);
+        let mut due: Vec<SignedVote> = Vec::new();
+        let mut past_due: Vec<SignedVote> = Vec::new();
+        for ((r, _, t), sv) in &self.buffered_votes {
+            if *r == round {
+                due.push(sv.clone());
+            } else if *r < round && *t == VoteType::Prevote && *r >= floor {
+                past_due.push(sv.clone());
+            }
+        }
         self.buffered_votes.retain(|(r, _, _), _| *r > round);
+        for sv in past_due {
+            let _ = self.insert_past_round_prevote(sv);
+        }
         for sv in due {
             let _ = self.insert_current_round_vote(sv);
         }
@@ -2725,8 +2895,9 @@ impl Engine {
     /// history, equivocation marks, and evidence are kept; the
     /// per-round proposal and vote flags are cleared. Buffered
     /// votes for the new round are replayed into the live tally
-    /// (ADR-111); buffered votes for rounds left behind are
-    /// dropped — the engine never revisits them.
+    /// (ADR-111); buffered prevotes for rounds left behind
+    /// are retained as past-round evidence (ADR-127), other
+    /// left-behind votes are dropped.
     ///
     /// At `u32::MAX` this is a no-op (C2, terminal-safe): the
     /// round cannot move, so the proposal and the voted flags
@@ -3992,9 +4163,12 @@ mod tests {
             engine.prevote_tally(3),
             vec![(Some(hash), 200), (None, 0)]
         );
-        // A buffered vote for a round the jump SKIPPED (round
-        // 2, buffered before the jump) is dropped, never
-        // replayed: the engine never revisits round 2.
+        // A buffered PREVOTE for a round the jump SKIPPED
+        // (round 2, buffered before the jump) is retained
+        // as past-round evidence (ADR-127, superseding the
+        // ADR-111 drop): it lands in round 2's tally, where
+        // it can complete a round-2 polka, but it never
+        // counts toward round 3's tally or decisions.
         let (_state2, set2, keys2) = four_validator_state();
         let mut engine2 = engine_for(set2, addr_of(0x11));
         let skipped =
@@ -4007,8 +4181,13 @@ mod tests {
         assert_eq!(engine2.round(), 3);
         assert_eq!(
             engine2.prevote_tally(2),
-            vec![(None, 0)],
-            "a vote for a jumped-past round must be dropped"
+            vec![(Some(hash), 100), (None, 0)],
+            "a jumped-past buffered prevote is retained as round-2 evidence (ADR-127)"
+        );
+        assert_eq!(
+            engine2.valid_value(),
+            None,
+            "100 of 400 is no polka: retained evidence alone sets no valid value"
         );
         assert_eq!(
             engine2.prevote_tally(3),
@@ -4732,6 +4911,431 @@ mod tests {
         assert_eq!(engine.valid_value(), None);
         assert_eq!(engine.valid_value_block(), None);
         assert_eq!(engine.repropose_block(), None);
+    }
+
+    /// ADR-127 test setup: the height-1864 stake shape — five
+    /// validators, total 13320, quorum 8881. `me` (3520, the
+    /// bootstrap analogue) plus the 4020 validator cannot form
+    /// a quorum alone (7540); the trio (2050+1905+1825 = 5780)
+    /// cannot either; trio + either big validator can.
+    /// Keys are returned in stake order [3520, 4020, 2050,
+    /// 1905, 1825]; the engine under test is keys[0].
+    fn incident_1864_state() -> (State, ValidatorSet, Vec<SigningKey>) {
+        let mut genesis = Genesis::empty(DEV_CHAIN_ID);
+        let mut keys = Vec::new();
+        for seed in [0x11u8, 0x22, 0x33, 0x44, 0x55] {
+            let k = key(seed);
+            let pk = k.verifying_key().to_bytes();
+            genesis
+                .initial_balances
+                .insert(Address::from_pubkey(&pk), Amount(10_000));
+            keys.push(k);
+        }
+        let mut state = genesis.into_state();
+        for (k, stake) in keys.iter().zip([3520u128, 4020, 2050, 1905, 1825]) {
+            let pk = k.verifying_key().to_bytes();
+            state
+                .bond(&Address::from_pubkey(&pk), &pk, Amount(stake))
+                .unwrap();
+        }
+        let set = ValidatorSet::from_state(&state);
+        assert_eq!(set.total_power(), 13320);
+        (state, set, keys)
+    }
+
+    #[test]
+    fn past_round_polka_evidence_sets_valid_value_and_finalizes() {
+        // ADR-127 regression (live Part K height 1864): this
+        // node runs ahead in rounds. At round 5 the slower
+        // validators polka X (trio 5780 + 4020 = 9800 >= 8881)
+        // and lock on it; their round-5 prevotes and X's
+        // round-5 proposal reach this node only at round 8.
+        // Pre-ADR-127 every one of those messages died as
+        // WrongRound: the local tally never showed the polka,
+        // valid_value stayed None, and the node nil-prevoted
+        // against the locked trio for 194 rounds until a
+        // restart. With past-round evidence retained, the
+        // node records the polka, prevotes X, and the height
+        // finalizes without a restart.
+        let (state, set, keys) = incident_1864_state();
+        let me = addr_of(0x11);
+        let mut engine = engine_for(set, me);
+        let proposer5 = engine.proposer_for(5).unwrap();
+        let block_x = build_block(
+            &state,
+            0,
+            Hash::zero(),
+            proposer5,
+            pubkey_of(&keys, proposer5),
+            NOW,
+        );
+        let hash_x = block_x.hash();
+        // This node races ahead: rounds 5-7 end on timeout
+        // nils (X's proposal has not reached it yet).
+        for _ in 0..5 {
+            engine.advance_round();
+        }
+        for _ in 0..3 {
+            let t = engine.prevote_timeout().expect("timeout prevote cast");
+            assert_eq!(t.block_hash, None, "ahead node nil-prevotes");
+            engine.advance_round();
+        }
+        assert_eq!(engine.round(), 8);
+        assert_eq!(engine.valid_value(), None);
+        // X's round-5 proposal arrives late: validated and
+        // cached (ADR-127 cache-only path), outcome still
+        // WrongRound — the slot and round are untouched.
+        let outcome = engine.on_proposal(proposal(block_x, 5), &state);
+        assert!(
+            matches!(
+                outcome,
+                ProposalOutcome::Rejected(ProposalError::WrongRound {
+                    expected: 8,
+                    got: 5
+                })
+            ),
+            "past-round proposal reports WrongRound, got {outcome:?}"
+        );
+        assert_eq!(engine.round(), 8, "cache-only path never moves the round");
+        assert!(!engine.has_proposal(), "cache-only path never fills the slot");
+        // The delayed round-5 prevotes arrive: retained as
+        // evidence, they complete the round-5 polka locally.
+        for k in &keys[1..] {
+            let sv = signed_vote(DEV_CHAIN_ID, k, 0, 5, VoteType::Prevote, Some(hash_x));
+            assert_eq!(
+                engine.on_vote(sv),
+                VoteOutcome::Accepted,
+                "past-round prevote admitted as evidence"
+            );
+        }
+        assert!(engine.has_quorum(5, VoteType::Prevote, Some(hash_x)));
+        assert_eq!(
+            engine.valid_value(),
+            Some((hash_x, 5)),
+            "past-round polka recorded as the valid value"
+        );
+        assert_eq!(
+            engine.prevotable_valid_value(),
+            Some(hash_x),
+            "body resolved from the past-round cache"
+        );
+        // The node now prevotes X instead of nil, the trio
+        // joins (3520 + 5780 = 9300 >= 8881), and the height
+        // finalizes — no restart.
+        let prevote = engine
+            .take_prevote()
+            .expect("node prevotes the past-round valid value");
+        assert_eq!(prevote.block_hash, Some(hash_x));
+        for k in &keys[2..] {
+            let sv = signed_vote(DEV_CHAIN_ID, k, 0, 8, VoteType::Prevote, Some(hash_x));
+            assert_eq!(engine.on_vote(sv), VoteOutcome::Accepted);
+        }
+        let pre = engine
+            .take_precommit()
+            .expect("node precommits on the round-8 polka");
+        assert_eq!(pre.block_hash, Some(hash_x));
+        for k in &keys[2..] {
+            let sv = signed_vote(DEV_CHAIN_ID, k, 0, 8, VoteType::Precommit, Some(hash_x));
+            assert_eq!(engine.on_vote(sv), VoteOutcome::Accepted);
+        }
+        let fin = engine.finalized().expect("height finalizes on X");
+        assert_eq!(fin.block.hash(), hash_x);
+    }
+
+    #[test]
+    fn past_round_polka_below_lock_round_never_unlocks() {
+        // ADR-127 safety twin: locked on L at round 5. A
+        // past-round polka for X at round 4, observed late,
+        // must not unlock (polka round <= lock round; the
+        // max-round keeping in refresh_valid_value plus the
+        // strict-> unlock rule both guard this). A polka for
+        // X at round 7, also observed late, unlocks.
+        let (state, set, keys) = incident_1864_state();
+        let me = addr_of(0x11);
+        let mut engine = engine_for(set, me);
+        let proposer5 = engine.proposer_for(5).unwrap();
+        let block_l = build_block(
+            &state,
+            0,
+            Hash::zero(),
+            proposer5,
+            pubkey_of(&keys, proposer5),
+            NOW,
+        );
+        let hash_l = block_l.hash();
+        let block_x = build_block(
+            &state,
+            0,
+            Hash::zero(),
+            proposer5,
+            pubkey_of(&keys, proposer5),
+            NOW + 1,
+        );
+        let hash_x = block_x.hash();
+        assert_ne!(hash_l, hash_x);
+        // Lock on L at round 5 (polka + precommit).
+        for _ in 0..5 {
+            engine.advance_round();
+        }
+        assert_eq!(
+            engine.on_proposal(proposal(block_l, 5), &state),
+            ProposalOutcome::Accepted
+        );
+        assert_eq!(
+            engine.take_prevote().expect("prevote L").block_hash,
+            Some(hash_l)
+        );
+        for k in &keys[1..] {
+            let sv = signed_vote(DEV_CHAIN_ID, k, 0, 5, VoteType::Prevote, Some(hash_l));
+            assert_eq!(engine.on_vote(sv), VoteOutcome::Accepted);
+        }
+        assert_eq!(
+            engine.take_precommit().expect("precommit L").block_hash,
+            Some(hash_l)
+        );
+        assert_eq!(engine.locked.as_ref().map(|l| l.round), Some(5));
+        assert_eq!(engine.valid_value(), Some((hash_l, 5)));
+        // Late evidence: X polka'd at round 4 (below the lock
+        // round). Observed at round 8.
+        for _ in 0..3 {
+            engine.advance_round();
+        }
+        assert_eq!(engine.round(), 8);
+        for k in &keys[1..] {
+            let sv = signed_vote(DEV_CHAIN_ID, k, 0, 4, VoteType::Prevote, Some(hash_x));
+            assert_eq!(engine.on_vote(sv), VoteOutcome::Accepted);
+        }
+        assert!(engine.has_quorum(4, VoteType::Prevote, Some(hash_x)));
+        assert_eq!(
+            engine.valid_value(),
+            Some((hash_l, 5)),
+            "an older polka never replaces the valid value"
+        );
+        // Cache X's body (round-4 proposal, late) so the
+        // no-body guard cannot mask the unlock check.
+        let _ = engine.on_proposal(proposal(block_x.clone(), 4), &state);
+        let prevote = engine.take_prevote().expect("locked node prevotes");
+        assert_eq!(
+            prevote.block_hash,
+            Some(hash_l),
+            "past-round polka at round 4 does not unlock a round-5 lock"
+        );
+        // Positive control: X polka at round 7 (above the
+        // lock round), observed late at round 9, unlocks.
+        engine.advance_round();
+        for k in &keys[1..] {
+            let sv = signed_vote(DEV_CHAIN_ID, k, 0, 7, VoteType::Prevote, Some(hash_x));
+            assert_eq!(engine.on_vote(sv), VoteOutcome::Accepted);
+        }
+        assert_eq!(engine.valid_value(), Some((hash_x, 7)));
+        let prevote = engine.take_prevote().expect("unlocked node prevotes");
+        assert_eq!(
+            prevote.block_hash,
+            Some(hash_x),
+            "past-round polka strictly above the lock round unlocks"
+        );
+    }
+
+    #[test]
+    fn past_round_polka_without_body_not_prevoted_until_body_cached() {
+        // ADR-127 no-body guard on the past-round path: a
+        // polka learned from late prevotes sets the valid
+        // value, but the hash is not prevoted until its body
+        // is validated and cached (here via the past-round
+        // cache-only proposal path).
+        let (state, set, keys) = incident_1864_state();
+        let me = addr_of(0x11);
+        let mut engine = engine_for(set, me);
+        let proposer5 = engine.proposer_for(5).unwrap();
+        let block_x = build_block(
+            &state,
+            0,
+            Hash::zero(),
+            proposer5,
+            pubkey_of(&keys, proposer5),
+            NOW,
+        );
+        let hash_x = block_x.hash();
+        for _ in 0..8 {
+            engine.advance_round();
+        }
+        // Late prevotes only — X's proposal never arrives.
+        for k in &keys[1..] {
+            let sv = signed_vote(DEV_CHAIN_ID, k, 0, 5, VoteType::Prevote, Some(hash_x));
+            assert_eq!(engine.on_vote(sv), VoteOutcome::Accepted);
+        }
+        assert_eq!(engine.valid_value(), Some((hash_x, 5)));
+        assert_eq!(
+            engine.prevotable_valid_value(),
+            None,
+            "tally-known hash without a body is not prevotable"
+        );
+        assert!(
+            engine.take_prevote().is_none(),
+            "node waits rather than prevoting a bodyless hash"
+        );
+        let timeout = engine.prevote_timeout().expect("timeout prevote cast");
+        assert_eq!(
+            timeout.block_hash, None,
+            "timeout prevote stays nil without the body"
+        );
+        // The body arrives as a late round-5 proposal: cached,
+        // and X becomes prevotable.
+        engine.advance_round();
+        let _ = engine.on_proposal(proposal(block_x, 5), &state);
+        assert_eq!(engine.prevotable_valid_value(), Some(hash_x));
+        let prevote = engine.take_prevote().expect("node prevotes X");
+        assert_eq!(prevote.block_hash, Some(hash_x));
+    }
+
+    #[test]
+    fn past_round_evidence_window_bounds_admission() {
+        // ADR-127 window pins: at round 100 the evidence
+        // window is [36, 100]. Round-35 prevotes/proposals
+        // are rejected and leave no trace; round-36 prevotes
+        // are admitted; past-round PRECOMMITS are never
+        // admitted (finality still requires a current-round
+        // precommit quorum); equivocation on a retained round
+        // is detected exactly as on the live path.
+        let (state, set, keys) = incident_1864_state();
+        let me = addr_of(0x11);
+        let mut engine = engine_for(set, me);
+        let proposer36 = engine.proposer_for(36).unwrap();
+        let block_x = build_block(
+            &state,
+            0,
+            Hash::zero(),
+            proposer36,
+            pubkey_of(&keys, proposer36),
+            NOW,
+        );
+        let hash_x = block_x.hash();
+        for _ in 0..100 {
+            engine.advance_round();
+        }
+        assert_eq!(engine.round(), 100);
+        // Below the window: rejected, no evidence retained.
+        let sv = signed_vote(DEV_CHAIN_ID, &keys[2], 0, 35, VoteType::Prevote, Some(hash_x));
+        assert_eq!(
+            engine.on_vote(sv),
+            VoteOutcome::Rejected(VoteRejectReason::WrongRound {
+                expected: 100,
+                got: 35
+            })
+        );
+        let outcome = engine.on_proposal(proposal(block_x.clone(), 35), &state);
+        assert!(matches!(
+            outcome,
+            ProposalOutcome::Rejected(ProposalError::WrongRound { .. })
+        ));
+        // Window floor: admitted.
+        let sv = signed_vote(DEV_CHAIN_ID, &keys[2], 0, 36, VoteType::Prevote, Some(hash_x));
+        assert_eq!(engine.on_vote(sv), VoteOutcome::Accepted);
+        // Past-round precommit: still rejected.
+        let sv = signed_vote(DEV_CHAIN_ID, &keys[2], 0, 36, VoteType::Precommit, Some(hash_x));
+        assert_eq!(
+            engine.on_vote(sv),
+            VoteOutcome::Rejected(VoteRejectReason::WrongRound {
+                expected: 100,
+                got: 36
+            }),
+            "past-round precommits are not evidence-admitted"
+        );
+        // Complete the round-36 polka from retained evidence.
+        for k in [&keys[1], &keys[3], &keys[4]] {
+            let sv = signed_vote(DEV_CHAIN_ID, k, 0, 36, VoteType::Prevote, Some(hash_x));
+            assert_eq!(engine.on_vote(sv), VoteOutcome::Accepted);
+        }
+        assert_eq!(engine.valid_value(), Some((hash_x, 36)));
+        assert_eq!(
+            engine.prevotable_valid_value(),
+            None,
+            "the round-35 proposal was outside the window: body not cached"
+        );
+        // In-window late proposal caches the body.
+        let _ = engine.on_proposal(proposal(block_x, 36), &state);
+        assert_eq!(engine.prevotable_valid_value(), Some(hash_x));
+        // Duplicate past-round prevote is a duplicate, and a
+        // conflicting one is double-sign evidence that
+        // excludes the voter (tally drops below quorum; the
+        // recorded valid value is not retracted, ADR-125).
+        let sv = signed_vote(DEV_CHAIN_ID, &keys[2], 0, 36, VoteType::Prevote, Some(hash_x));
+        assert_eq!(engine.on_vote(sv), VoteOutcome::Duplicate);
+        let sv = signed_vote(DEV_CHAIN_ID, &keys[2], 0, 36, VoteType::Prevote, None);
+        assert!(matches!(engine.on_vote(sv), VoteOutcome::DoubleSign(_)));
+        assert!(
+            !engine.has_quorum(36, VoteType::Prevote, Some(hash_x)),
+            "equivocator's power is excluded from the retained tally"
+        );
+        assert_eq!(
+            engine.valid_value(),
+            Some((hash_x, 36)),
+            "recorded polka is not retracted on later equivocation"
+        );
+    }
+
+    #[test]
+    fn buffered_prevote_jumped_past_becomes_past_round_evidence() {
+        // ADR-127: a prevote buffered for a future round
+        // (ADR-111) whose round the engine then jumps past
+        // used to be dropped in replay — the same evidence
+        // loss as a late arrival, through the other door. It
+        // is now retained as past-round evidence.
+        let (state, set, keys) = incident_1864_state();
+        let me = addr_of(0x11);
+        let mut engine = engine_for(set, me);
+        let proposer3 = engine.proposer_for(3).unwrap();
+        let block_x = build_block(
+            &state,
+            0,
+            Hash::zero(),
+            proposer3,
+            pubkey_of(&keys, proposer3),
+            NOW,
+        );
+        let hash_x = block_x.hash();
+        let proposer10 = engine.proposer_for(10).unwrap();
+        let block_y = build_block(
+            &state,
+            0,
+            Hash::zero(),
+            proposer10,
+            pubkey_of(&keys, proposer10),
+            NOW + 1,
+        );
+        // E's round-3 prevote for X is buffered (1825 < 1/3
+        // of 13320, so no ADR-111 jump).
+        let sv = signed_vote(DEV_CHAIN_ID, &keys[4], 0, 3, VoteType::Prevote, Some(hash_x));
+        assert_eq!(engine.on_vote(sv), VoteOutcome::Buffered);
+        // A valid round-10 proposal jumps the engine past
+        // round 3; the buffered prevote must survive as
+        // round-3 evidence.
+        assert_eq!(
+            engine.on_proposal(proposal(block_y, 10), &state),
+            ProposalOutcome::Accepted
+        );
+        assert_eq!(engine.round(), 10);
+        assert_eq!(
+            engine.prevote_tally(3),
+            vec![(Some(hash_x), 1825), (None, 0)],
+            "jumped-past buffered prevote retained in the round-3 tally"
+        );
+        // The rest of the round-3 polka arrives late and
+        // completes it (1825 + 2050 + 1905 + 4020 = 9800).
+        for k in [&keys[1], &keys[2], &keys[3]] {
+            let sv = signed_vote(DEV_CHAIN_ID, k, 0, 3, VoteType::Prevote, Some(hash_x));
+            assert_eq!(engine.on_vote(sv), VoteOutcome::Accepted);
+        }
+        assert_eq!(engine.valid_value(), Some((hash_x, 3)));
+        // With X's body cached via the late round-3 proposal,
+        // the valid value dominates the round-10 slot (Y).
+        let _ = engine.on_proposal(proposal(block_x, 3), &state);
+        let prevote = engine.take_prevote().expect("node prevotes");
+        assert_eq!(
+            prevote.block_hash,
+            Some(hash_x),
+            "past-round valid value dominates the slot proposal"
+        );
     }
 
     #[test]

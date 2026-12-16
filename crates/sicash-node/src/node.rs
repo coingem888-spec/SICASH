@@ -4124,8 +4124,9 @@ mod tests {
 
         // Converge all three at round 2: nodes 0 and 1 time out
         // of round 1 (their round-1 nil votes go to each other
-        // and to node 2, which rejects them as past-round —
-        // correctly: it is already at round 2).
+        // and to node 2, which retains the prevotes as
+        // past-round evidence, ADR-127 — nil evidence changes
+        // nothing — and rejects the precommits as past-round).
         force_round_and_deliver(&mut nodes, 0);
         force_round_and_deliver(&mut nodes, 1);
         assert!(nodes.iter().all(|n| n.engine.round() == 2));

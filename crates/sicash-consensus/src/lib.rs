@@ -27,7 +27,7 @@ pub mod vote;
 
 pub use engine::{
     Engine, FinalityProofError, FinalizedBlock, LockedValue, ProposalError, ProposalOutcome,
-    VoteOutcome, VoteRejectReason,
+    VoteOutcome, VoteRejectReason, MAX_PAST_ROUND_EVIDENCE,
 };
 pub use sicash_core::{Address, Amount, Block, Hash, ValidatorRecord};
 pub use participation::{tally_participation, Participation};

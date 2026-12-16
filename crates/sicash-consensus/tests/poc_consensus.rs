@@ -719,3 +719,147 @@ fn regression_adr125_valid_value_survives_burned_precommit() {
     let timeout = engine.prevote_timeout().expect("timeout prevote");
     assert_eq!(timeout.block_hash, None);
 }
+
+// ---------------------------------------------------------------------
+// ADR-127: valid-value observation asymmetry (live Part K
+// height 1864, 2026-12-15). ADR-125 records the valid value
+// from the node's local prevote tally, but a node running
+// AHEAD in rounds rejected the slower validators' prevotes
+// as WrongRound, so its tally never showed the polka they
+// formed (trio 5780 locked on the block; the ahead node
+// nil-prevoted against them for 194 rounds until a watchdog
+// restart). ADR-127 retains past-round prevote evidence
+// within a 64-round window (and validates+caches past-round
+// proposal bodies), so the polka is recorded with its true
+// round no matter when its votes arrive.
+// ---------------------------------------------------------------------
+
+/// Five PoS validators at the height-1864 stakes: total
+/// 13320, quorum 8881. keys[0] (3520) is the ahead node;
+/// the trio keys[2..] (5780) plus keys[1] (4020) polka
+/// without it.
+fn incident_1864_pos_state() -> (State, ValidatorSet, Vec<SigningKey>) {
+    let mut genesis = Genesis::empty(DEV_CHAIN_ID);
+    let mut keys = Vec::new();
+    for seed in [0x11u8, 0x22, 0x33, 0x44, 0x55] {
+        let k = key(seed);
+        let pk = k.verifying_key().to_bytes();
+        genesis
+            .initial_balances
+            .insert(Address::from_pubkey(&pk), Amount(10_000));
+        keys.push(k);
+    }
+    let mut state = genesis.into_state();
+    for (k, stake) in keys.iter().zip([3520u128, 4020, 2050, 1905, 1825]) {
+        let pk = k.verifying_key().to_bytes();
+        state
+            .bond(&Address::from_pubkey(&pk), &pk, Amount(stake))
+            .unwrap();
+    }
+    state.transition_height = Some(0);
+    let set = ValidatorSet::from_state(&state);
+    (state, set, keys)
+}
+
+#[test]
+fn regression_adr127_past_round_polka_evidence_recovers_ahead_node() {
+    let (state, set, keys) = incident_1864_pos_state();
+    let me = addr_of(0x11);
+    let mut engine = Engine::new(DEV_CHAIN_ID, me, 0, set, Hash::zero(), None, NOW);
+    let proposer5 = engine.proposer_for(5).unwrap();
+    let block_x = build_block(&state, 0, proposer5, pubkey_of(&keys, proposer5), NOW);
+    let hash_x = block_x.hash();
+    // This node races ahead to round 8 on timeout nils;
+    // X's round-5 proposal and the round-5 prevotes that
+    // polka'd it are still in flight.
+    for _ in 0..5 {
+        engine.advance_round();
+    }
+    for _ in 0..3 {
+        let t = engine.prevote_timeout().expect("timeout prevote");
+        assert_eq!(t.block_hash, None);
+        engine.advance_round();
+    }
+    assert_eq!(engine.round(), 8);
+    assert_eq!(engine.valid_value(), None);
+    // The late round-5 proposal is validated and cached
+    // (outcome stays WrongRound; the slot is untouched).
+    let outcome = engine.on_proposal(proposal(block_x, 5, proposer5), &state);
+    assert!(matches!(
+        outcome,
+        ProposalOutcome::Rejected(ProposalError::WrongRound {
+            expected: 8,
+            got: 5
+        })
+    ));
+    assert!(!engine.has_proposal());
+    // The late round-5 prevotes complete the polka
+    // locally (4020 + 5780 = 9800 >= 8881). Pre-fix every
+    // one is rejected WrongRound and the valid value is
+    // never recorded — the 1864 stall.
+    for k in &keys[1..] {
+        let sv = signed_vote(k, 0, 5, VoteType::Prevote, Some(hash_x));
+        assert_eq!(
+            engine.on_vote(sv),
+            VoteOutcome::Accepted,
+            "past-round prevote admitted as evidence"
+        );
+    }
+    assert_eq!(engine.prevote_polka(5), Some(Some(hash_x)));
+    assert_eq!(engine.valid_value(), Some((hash_x, 5)));
+    assert_eq!(engine.prevotable_valid_value(), Some(hash_x));
+    // The node prevotes X, the trio joins (3520 + 5780 =
+    // 9300 >= 8881), and the height finalizes — no
+    // restart.
+    let prevote = engine
+        .take_prevote()
+        .expect("ahead node prevotes the past-round valid value");
+    assert_eq!(prevote.block_hash, Some(hash_x));
+    for k in &keys[2..] {
+        let sv = signed_vote(k, 0, 8, VoteType::Prevote, Some(hash_x));
+        assert_eq!(engine.on_vote(sv), VoteOutcome::Accepted);
+    }
+    let pre = engine
+        .take_precommit()
+        .expect("node precommits on the round-8 polka");
+    assert_eq!(pre.block_hash, Some(hash_x));
+    for k in &keys[2..] {
+        let sv = signed_vote(k, 0, 8, VoteType::Precommit, Some(hash_x));
+        assert_eq!(engine.on_vote(sv), VoteOutcome::Accepted);
+    }
+    let fin = engine.finalized().expect("height finalizes on X");
+    assert_eq!(fin.block.hash(), hash_x);
+
+    // Window bound: evidence older than 64 rounds behind
+    // the current round is still rejected, and past-round
+    // precommits are never admitted.
+    let (state, set, keys) = incident_1864_pos_state();
+    let mut engine = Engine::new(DEV_CHAIN_ID, me, 0, set, Hash::zero(), None, NOW);
+    let proposer36 = engine.proposer_for(36).unwrap();
+    let block_x = build_block(&state, 0, proposer36, pubkey_of(&keys, proposer36), NOW);
+    let hash_x = block_x.hash();
+    for _ in 0..100 {
+        engine.advance_round();
+    }
+    let sv = signed_vote(&keys[2], 0, 35, VoteType::Prevote, Some(hash_x));
+    assert!(matches!(
+        engine.on_vote(sv),
+        VoteOutcome::Rejected(sicash_consensus::VoteRejectReason::WrongRound {
+            expected: 100,
+            got: 35
+        })
+    ));
+    let sv = signed_vote(&keys[2], 0, 36, VoteType::Precommit, Some(hash_x));
+    assert!(matches!(
+        engine.on_vote(sv),
+        VoteOutcome::Rejected(sicash_consensus::VoteRejectReason::WrongRound { .. })
+    ));
+    let sv = signed_vote(&keys[2], 0, 36, VoteType::Prevote, Some(hash_x));
+    assert_eq!(engine.on_vote(sv), VoteOutcome::Accepted);
+    let outcome = engine.on_proposal(proposal(block_x, 35, proposer36), &state);
+    assert!(matches!(
+        outcome,
+        ProposalOutcome::Rejected(ProposalError::WrongRound { .. })
+    ));
+    assert_eq!(engine.valid_value(), None);
+}
