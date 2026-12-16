@@ -863,3 +863,333 @@ fn regression_adr127_past_round_polka_evidence_recovers_ahead_node() {
     ));
     assert_eq!(engine.valid_value(), None);
 }
+
+// ---------------------------------------------------------------------
+// ADR-128: peer-connect catch-up gossip (live Part K height
+// 2421, 2026-12-16). Gossip was fire-and-forget: a restarted
+// trio resumed ~140 rounds behind the bootstrap — beyond
+// ADR-127's 64-round evidence window — and the bootstrap's
+// retained block was never re-gossiped to the reconnected
+// peers, so ADR-124's validated-proposal jump never
+// triggered and realignment took minutes of round-by-round
+// drift. ADR-128 sends a newly connected peer a bounded
+// catch-up bundle (held proposals, re-rounded variants, own
+// current-round votes); the receiver validates every
+// message through the ordinary paths. These tests pin the
+// engine-side bundle contents and the receiver behaviour
+// the bundle relies on; the node-side send-on-connect path
+// is covered in `sicash-node` tests.
+// ---------------------------------------------------------------------
+
+/// Build the ADR-128 bundle the way the node does
+/// (`RealNode::catch_up_messages`): held proposals as
+/// originally received, then a re-rounded variant of each
+/// earlier-round body at the sender's current round, then
+/// the sender's own current-round votes. Returns
+/// (proposals in send order, votes).
+fn catch_up_bundle(sender: &Engine) -> (Vec<Proposal>, Vec<SignedVote>) {
+    let held = sender.catch_up_proposals();
+    let mut proposals: Vec<Proposal> = held.clone();
+    for p in &held {
+        if p.round < sender.round() {
+            proposals.push(Proposal {
+                height: sender.height(),
+                round: sender.round(),
+                proposer: sender_proposer_of(sender),
+                block: p.block.clone(),
+                evidence: vec![],
+            });
+        }
+    }
+    (proposals, sender.catch_up_votes())
+}
+
+/// The sender's own address, recovered from its catch-up
+/// votes when present (the engine exposes no address
+/// getter; the node builds re-rounded variants with its
+/// own address directly).
+fn sender_proposer_of(sender: &Engine) -> Address {
+    sender
+        .catch_up_votes()
+        .first()
+        .map(|sv| sv.vote.voter)
+        .expect("sender must have cast a current-round vote for the bundle")
+}
+
+#[test]
+fn regression_adr128_catch_up_realigns_drifted_peer() {
+    // Height-2421 shape at engine level: sender A (keys[0],
+    // 3520) is locked on X at round ~240; restarted peer B
+    // (keys[2], 2050) resumed at round 98 with no proposal.
+    // The round gap (142) exceeds both ADR-127's evidence
+    // window and the vote-buffer cap, so without catch-up
+    // B can only drift. With the bundle, B jumps on the
+    // validated re-rounded proposal, prevotes X, and the
+    // height finalizes.
+    let (state, set, keys) = incident_1864_pos_state();
+    let a_addr = addr_of(0x11);
+    let b_addr = addr_of(0x33);
+    let mut a = Engine::new(DEV_CHAIN_ID, a_addr, 0, set.clone(), Hash::zero(), None, NOW);
+    let mut b = Engine::new(DEV_CHAIN_ID, b_addr, 0, set, Hash::zero(), None, NOW);
+
+    // Round 5: X is proposed; A and the trio polka it and A
+    // locks (3520 + 5780 = 9300 >= 8881; the 4020 validator
+    // stays silent so no precommit quorum forms).
+    let proposer5 = a.proposer_for(5).unwrap();
+    let block_x = build_block(&state, 0, proposer5, pubkey_of(&keys, proposer5), NOW);
+    let hash_x = block_x.hash();
+    for _ in 0..5 {
+        a.advance_round();
+    }
+    assert_eq!(
+        a.on_proposal(proposal(block_x.clone(), 5, proposer5), &state),
+        ProposalOutcome::Accepted
+    );
+    let a_prevote = a.take_prevote().expect("A prevotes X");
+    assert_eq!(a_prevote.block_hash, Some(hash_x));
+    for k in &keys[2..] {
+        let sv = signed_vote(k, 0, 5, VoteType::Prevote, Some(hash_x));
+        assert_eq!(a.on_vote(sv), VoteOutcome::Accepted);
+    }
+    assert_eq!(a.prevote_polka(5), Some(Some(hash_x)));
+    let a_precommit = a.take_precommit().expect("A precommits on the polka");
+    assert_eq!(a_precommit.block_hash, Some(hash_x));
+    assert_eq!(a.locked_block().map(|bl| bl.hash()), Some(hash_x));
+
+    // A drifts ahead to the first round >= 240 where A is
+    // the designated proposer (PoS: the re-rounded catch-up
+    // variant must pass the designated-proposer check; in
+    // PoW mode any proposer passes, covered node-side).
+    let mut target_round = 240;
+    while a.proposer_for(target_round) != Some(a_addr) {
+        target_round += 1;
+    }
+    while a.round() < target_round {
+        a.advance_round();
+    }
+    let a_prevote = a.take_prevote().expect("locked A prevotes X");
+    assert_eq!(a_prevote.block_hash, Some(hash_x));
+    // A's own prevote is recorded unsigned by the engine;
+    // the node signs and records it (record_own_signed_vote)
+    // before broadcast — mirror that so the bundle carries
+    // the signed vote.
+    a.record_own_signed_vote(SignedVote::sign(
+        DEV_CHAIN_ID,
+        a_prevote,
+        key_of(&keys, a_addr),
+    ));
+
+    // B resumed at round 98 (ADR-124 resume), holding
+    // nothing: its timeout prevote is nil and X's round-5
+    // votes are beyond every window it has.
+    for _ in 0..98 {
+        b.advance_round();
+    }
+    assert_eq!(b.round(), 98);
+    assert_eq!(b.valid_value(), None);
+    assert!(!b.has_proposal());
+
+    // Bundle contents: exactly the held X proposal (lock
+    // and valid value deduplicate to one body), its
+    // re-rounded variant at A's round, and A's signed
+    // current-round prevote. Bounded, current height only.
+    let (proposals, votes) = catch_up_bundle(&a);
+    assert_eq!(a.catch_up_proposals().len(), 1);
+    assert_eq!(proposals.len(), 2, "original + re-rounded variant");
+    assert_eq!(proposals[0].round, 5);
+    assert_eq!(proposals[1].round, target_round);
+    assert!(proposals.iter().all(|p| p.height == 0 && p.block.hash() == hash_x));
+    assert_eq!(votes.len(), 1);
+    assert_eq!(votes[0].vote.voter, a_addr);
+    assert_eq!(votes[0].vote.round, target_round);
+    assert_eq!(votes[0].vote.block_hash, Some(hash_x));
+
+    // B receives the bundle in send order. The original
+    // (round 5) is outside B's ADR-127 window (98 - 5 = 93
+    // > 64): rejected, nothing cached — the pre-ADR-128
+    // dead end. The re-rounded variant jumps B straight to
+    // A's round through full validation (ADR-124).
+    let outcome = b.on_proposal(proposals[0].clone(), &state);
+    assert!(matches!(
+        outcome,
+        ProposalOutcome::Rejected(ProposalError::WrongRound { .. })
+    ));
+    assert_eq!(b.round(), 98, "original alone cannot realign B");
+    assert_eq!(
+        b.on_proposal(proposals[1].clone(), &state),
+        ProposalOutcome::Accepted
+    );
+    assert_eq!(b.round(), target_round, "validated proposal jumps B");
+    assert!(b.has_proposal());
+
+    // A's catch-up prevote now tallies as a current-round
+    // vote; B prevotes X from the slot; the trio joins and
+    // the height finalizes — seconds, not minutes of drift.
+    assert_eq!(b.on_vote(votes[0].clone()), VoteOutcome::Accepted);
+    let b_prevote = b.take_prevote().expect("B prevotes X after catch-up");
+    assert_eq!(b_prevote.block_hash, Some(hash_x));
+    for k in &keys[3..] {
+        let sv = signed_vote(k, 0, target_round, VoteType::Prevote, Some(hash_x));
+        assert_eq!(b.on_vote(sv), VoteOutcome::Accepted);
+    }
+    assert_eq!(b.prevote_polka(target_round), Some(Some(hash_x)));
+    let b_precommit = b.take_precommit().expect("B precommits on the polka");
+    assert_eq!(b_precommit.block_hash, Some(hash_x));
+    for k in [&keys[0], &keys[3], &keys[4]] {
+        let sv = signed_vote(k, 0, target_round, VoteType::Precommit, Some(hash_x));
+        assert_eq!(b.on_vote(sv), VoteOutcome::Accepted);
+    }
+    let fin = b.finalized().expect("height finalizes on X after catch-up");
+    assert_eq!(fin.block.hash(), hash_x);
+}
+
+#[test]
+fn adr128_catch_up_invalid_proposal_never_jumps_or_prevotes() {
+    // Safety twin: catch-up changes delivery timing, never
+    // acceptance. A re-rounded variant from a
+    // non-designated proposer (PoS) is rejected by the same
+    // validation a live proposal faces — no jump, no slot,
+    // no prevote for the block.
+    let (state, set, keys) = incident_1864_pos_state();
+    let b_addr = addr_of(0x33);
+    let mut b = Engine::new(DEV_CHAIN_ID, b_addr, 0, set, Hash::zero(), None, NOW);
+    for _ in 0..98 {
+        b.advance_round();
+    }
+    let proposer5 = b.proposer_for(5).unwrap();
+    let block_x = build_block(&state, 0, proposer5, pubkey_of(&keys, proposer5), NOW);
+    let hash_x = block_x.hash();
+    // Round 240 re-rounded by keys[1], who is not the
+    // designated proposer of that round (pick a round
+    // where that holds).
+    let mut round = 240;
+    while b.proposer_for(round) == Some(addr_of(0x22)) {
+        round += 1;
+    }
+    let forged = Proposal {
+        height: 0,
+        round,
+        proposer: addr_of(0x22),
+        block: block_x,
+        evidence: vec![],
+    };
+    let outcome = b.on_proposal(forged, &state);
+    assert!(
+        matches!(outcome, ProposalOutcome::Rejected(_)),
+        "non-designated catch-up proposal must be rejected, got {outcome:?}"
+    );
+    assert_eq!(b.round(), 98, "invalid catch-up proposal must not jump B");
+    assert!(!b.has_proposal());
+    assert_eq!(b.valid_value(), None);
+    let timeout = b.prevote_timeout().expect("timeout prevote");
+    assert_eq!(timeout.block_hash, None, "B never prevotes the forged block");
+    let _ = hash_x;
+}
+
+#[test]
+fn adr128_catch_up_equivocating_votes_are_excluded() {
+    // Safety twin: catch-up votes go through on_vote like
+    // any gossip vote. A peer whose bundle carries two
+    // conflicting prevotes for one round produces
+    // double-sign evidence and its power is excluded from
+    // the tally — catch-up is not a laundering path.
+    let (state, set, keys) = incident_1864_pos_state();
+    let b_addr = addr_of(0x33);
+    let mut b = Engine::new(DEV_CHAIN_ID, b_addr, 0, set, Hash::zero(), None, NOW);
+    let proposer0 = b.proposer_for(0).unwrap();
+    let block_x = build_block(&state, 0, proposer0, pubkey_of(&keys, proposer0), NOW);
+    let hash_x = block_x.hash();
+    let hash_y = Hash([0x99; 32]);
+    // keys[1] (4020) equivocates at round 0: X, then Y.
+    let first = signed_vote(&keys[1], 0, 0, VoteType::Prevote, Some(hash_x));
+    assert_eq!(b.on_vote(first), VoteOutcome::Accepted);
+    let second = signed_vote(&keys[1], 0, 0, VoteType::Prevote, Some(hash_y));
+    assert!(
+        matches!(b.on_vote(second), VoteOutcome::DoubleSign(_)),
+        "conflicting catch-up vote must surface as double-sign evidence"
+    );
+    // The trio prevotes X (5780); with keys[1] excluded
+    // there is no polka (5780 < 8881) — had the equivocated
+    // 4020 counted, X would show 9800 and a false polka.
+    for k in &keys[2..] {
+        let sv = signed_vote(k, 0, 0, VoteType::Prevote, Some(hash_x));
+        assert_eq!(b.on_vote(sv), VoteOutcome::Accepted);
+    }
+    assert_eq!(
+        b.prevote_polka(0),
+        None,
+        "equivocator power must stay excluded after catch-up votes"
+    );
+    assert_eq!(b.valid_value(), None);
+}
+
+#[test]
+fn adr128_catch_up_bundle_is_bounded_and_current_height_only() {
+    // Bound: a fresh engine bundles nothing; an engine
+    // holding a slot proposal bundles exactly it; after
+    // the height advances, nothing from the past height
+    // remains in the bundle.
+    let (state, set, keys) = incident_1864_pos_state();
+    let me = addr_of(0x11);
+    let mut engine = Engine::new(DEV_CHAIN_ID, me, 0, set.clone(), Hash::zero(), None, NOW);
+    assert!(engine.catch_up_proposals().is_empty());
+    assert!(engine.catch_up_votes().is_empty());
+
+    let proposer0 = engine.proposer_for(0).unwrap();
+    let block_x = build_block(&state, 0, proposer0, pubkey_of(&keys, proposer0), NOW);
+    let hash_x = block_x.hash();
+    assert_eq!(
+        engine.on_proposal(proposal(block_x.clone(), 0, proposer0), &state),
+        ProposalOutcome::Accepted
+    );
+    let held = engine.catch_up_proposals();
+    assert_eq!(held.len(), 1, "slot proposal only");
+    assert_eq!(held[0].block.hash(), hash_x);
+    assert!(engine.catch_up_votes().is_empty(), "no votes cast yet");
+
+    // Finalize height 0 (everyone prevotes + precommits X),
+    // advance, and confirm the bundle is empty again: no
+    // past-height proposal or vote can leak into a later
+    // connection's catch-up.
+    let prevote = engine.take_prevote().expect("prevote X");
+    engine.record_own_signed_vote(SignedVote::sign(
+        DEV_CHAIN_ID,
+        prevote,
+        key_of(&keys, me),
+    ));
+    for k in &keys[1..] {
+        let sv = signed_vote(k, 0, 0, VoteType::Prevote, Some(hash_x));
+        assert_eq!(engine.on_vote(sv), VoteOutcome::Accepted);
+    }
+    let precommit = engine.take_precommit().expect("precommit X");
+    engine.record_own_signed_vote(SignedVote::sign(
+        DEV_CHAIN_ID,
+        precommit,
+        key_of(&keys, me),
+    ));
+    for k in &keys[1..] {
+        let sv = signed_vote(k, 0, 0, VoteType::Precommit, Some(hash_x));
+        // The quorum (8881) is reached before the last
+        // precommit lands; votes after finalization are
+        // rejected AlreadyFinalized, which is fine here.
+        assert!(matches!(
+            engine.on_vote(sv),
+            VoteOutcome::Accepted | VoteOutcome::Rejected(_)
+        ));
+        if engine.finalized().is_some() {
+            break;
+        }
+    }
+    let fin = engine.take_finalized().expect("height 0 finalized");
+    let parent = fin.block.header.clone();
+    engine.advance_height(set, &parent);
+    assert_eq!(engine.height(), 1);
+    assert!(
+        engine.catch_up_proposals().is_empty(),
+        "no past-height proposal in the bundle"
+    );
+    assert!(
+        engine.catch_up_votes().is_empty(),
+        "no past-height vote in the bundle"
+    );
+}

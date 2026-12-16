@@ -720,6 +720,12 @@ pub struct RealNode {
     /// skip is conditioned on `is_connected`, never on the
     /// entry alone, so a dropped peer is still re-dialled.
     dial_addr_by_peer: HashMap<PeerId, PeerAddress>,
+    /// Peers already sent this connection's ADR-128 catch-up
+    /// bundle. A peer enters the set when its bundle is sent
+    /// and leaves it when it disconnects, so a reconnecting
+    /// peer is sent a fresh bundle for the then-current
+    /// height, while a stable connection is sent exactly one.
+    catchup_sent: HashSet<PeerId>,
     /// Last time a rejection from each peer was logged (Phase
     /// D, G2): proposal/sync rejections are rate-limited to one
     /// log line per peer per `REJECTION_LOG_INTERVAL`, so a
@@ -1163,6 +1169,7 @@ impl RealNode {
             dial_outstanding: HashSet::new(),
             dial_last_attempt: HashMap::new(),
             dial_addr_by_peer: HashMap::new(),
+            catchup_sent: HashSet::new(),
             rejection_log_last: HashMap::new(),
             until_height,
             deadline: run_secs.map(|s| Instant::now() + Duration::from_secs(s)),
@@ -1510,6 +1517,15 @@ impl RealNode {
             while let Ok(result) = self.dial_rx.try_recv() {
                 self.handle_dial_result(result);
             }
+
+            // 1b. ADR-128 catch-up: hand every peer that
+            // connected since the last tick the current
+            // height's held proposals and this node's own
+            // current-round votes, so a restarted peer
+            // realigns immediately instead of drifting
+            // round-by-round toward a round gap no live
+            // message can close.
+            self.send_catch_up_to_new_peers();
 
             // 2. Drain the network inbox. Priority lane (Q-15):
             // evidence is handled before ordinary traffic
@@ -2097,9 +2113,15 @@ impl RealNode {
             .max(own)
     }
 
-    fn propose_block(&mut self, block: Block, round: u32) -> Option<WireMessage> {
-        let evidence: Vec<DoubleSignEvidence> = self
-            .engine
+    /// Double-sign evidence this node can still act on:
+    /// observed by the engine, not yet applied as a slash,
+    /// and actionable at the current height. Carried by
+    /// every proposal this node originates (live proposals
+    /// and ADR-128 catch-up re-proposals alike), so a
+    /// receiver validates the same evidence set a live
+    /// re-proposal would carry.
+    fn actionable_evidence(&self) -> Vec<DoubleSignEvidence> {
+        self.engine
             .evidence()
             .iter()
             .filter(|ev| {
@@ -2107,7 +2129,11 @@ impl RealNode {
                     && self.engine.evidence_actionable(ev)
             })
             .cloned()
-            .collect();
+            .collect()
+    }
+
+    fn propose_block(&mut self, block: Block, round: u32) -> Option<WireMessage> {
+        let evidence = self.actionable_evidence();
         let prop = Proposal {
             height: self.engine.height(),
             round,
@@ -2122,6 +2148,124 @@ impl RealNode {
                 // peer attack. Log it and do not broadcast.
                 eprintln!("own proposal rejected: {e}");
                 None
+            }
+        }
+    }
+
+    /// The ADR-128 catch-up bundle for a newly connected
+    /// peer: everything the peer needs to realign to this
+    /// node's current height and round in seconds instead
+    /// of drifting round-by-round (live Part K height 2421:
+    /// a restarted trio resumed ~140 rounds behind, beyond
+    /// ADR-127's evidence window, and no live proposal
+    /// existed to jump on — the only body copy sat in the
+    /// bootstrap's retained tie-break winner).
+    ///
+    /// Contents, in send order (one TCP connection preserves
+    /// it, so the receiver realigns its round before the
+    /// votes arrive):
+    /// 1. The held proposals as originally received (slot,
+    ///    locked, valid-value, and tie-break-fallback
+    ///    bodies — `Engine::catch_up_proposals`). A receiver
+    ///    behind by less than the ADR-127 window validates
+    ///    and caches an earlier round's body through the
+    ///    past-round path; in PoS mode this original form is
+    ///    also the only one whose designated-proposer check
+    ///    can pass.
+    /// 2. For each held body proposed in an earlier round, a
+    ///    re-proposal at this node's current round, built
+    ///    exactly like a live re-proposal (`propose_block`:
+    ///    this node as proposer, current actionable
+    ///    evidence) but NOT fed to this node's own engine —
+    ///    the slot may already hold a proposal, and the
+    ///    bundle is for the receiver, whose ADR-124 jump
+    ///    path validates it fully before jumping. Without
+    ///    the re-rounded form, a peer more than 64 rounds
+    ///    behind could neither jump (the original's round
+    ///    is behind it) nor cache (outside its ADR-127
+    ///    window).
+    /// 3. This node's own current-round prevote and
+    ///    precommit, byte-identical to their original
+    ///    broadcasts (`Engine::catch_up_votes`). Peers'
+    ///    votes are never re-sent: that would be gossip
+    ///    amplification, and the receiver reconstructs the
+    ///    tallies from the own-votes in every bundle it
+    ///    receives.
+    ///
+    /// Bounded by construction: at most 4 held proposals
+    /// (slot/lock/valid-value/fallback, deduplicated), at
+    /// most 3 re-rounded variants (the slot's round is the
+    /// current round), and at most 2 votes — 9 messages,
+    /// current height only. The receiver runs every message
+    /// through the ordinary inbound paths; catch-up changes
+    /// delivery timing, never acceptance rules.
+    fn catch_up_messages(&self) -> Vec<WireMessage> {
+        let mut out = Vec::new();
+        let round = self.engine.round();
+        let proposals = self.engine.catch_up_proposals();
+        for p in &proposals {
+            out.push(WireMessage::Proposal(p.clone()));
+        }
+        let evidence = self.actionable_evidence();
+        for p in &proposals {
+            if p.round < round {
+                out.push(WireMessage::Proposal(Proposal {
+                    height: self.engine.height(),
+                    round,
+                    proposer: self.my_address,
+                    block: p.block.clone(),
+                    evidence: evidence.clone(),
+                }));
+            }
+        }
+        for sv in self.engine.catch_up_votes() {
+            out.push(WireMessage::Vote(sv));
+        }
+        debug_assert!(
+            out.len() <= 9,
+            "catch-up bundle bound: {} messages",
+            out.len()
+        );
+        out
+    }
+
+    /// Send the ADR-128 catch-up bundle to every peer that
+    /// connected since the last tick (ADR-128). Runs on the
+    /// main loop, where the engine state the bundle is built
+    /// from lives; `connected_peers` only ever contains
+    /// peers whose mutual-TLS + signed-Hello handshake
+    /// completed and was bound to the connection (ADR-049 /
+    /// audit N2), in both dial directions, so the bundle is
+    /// never sent to an unauthenticated peer. A peer that
+    /// disconnects leaves `catchup_sent`, so its next
+    /// connection earns a fresh bundle; a send failure
+    /// disconnects the peer inside `TcpNetwork::send`, so
+    /// the retry happens on reconnect, never in a loop.
+    fn send_catch_up_to_new_peers(&mut self) {
+        let connected = self.net.connected_peers();
+        self.catchup_sent.retain(|p| connected.contains(p));
+        let fresh: Vec<PeerId> = connected
+            .iter()
+            .filter(|p| !self.catchup_sent.contains(p))
+            .copied()
+            .collect();
+        if fresh.is_empty() {
+            return;
+        }
+        let bundle = self.catch_up_messages();
+        for peer in fresh {
+            for msg in &bundle {
+                let _ = self.net.send(&peer, msg);
+            }
+            self.catchup_sent.insert(peer);
+            if !bundle.is_empty() {
+                eprintln!(
+                    "catch-up sent peer={} height={} round={} messages={}",
+                    peer.to_hex(),
+                    self.engine.height(),
+                    self.engine.round(),
+                    bundle.len()
+                );
             }
         }
     }
@@ -3997,6 +4141,7 @@ mod tests {
                 dial_results += 1;
                 node.handle_dial_result(result);
             }
+            node.send_catch_up_to_new_peers();
             let mut batch = Vec::new();
             while let Ok(inb) = node.inbox.try_recv() {
                 batch.push(inb);
@@ -4197,6 +4342,319 @@ mod tests {
         assert!(
             nodes.iter().all(|n| n.highest_round_seen == 0),
             "highest_round_seen must reset on height advance"
+        );
+        drop(nodes);
+        for dir in dirs {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// ADR-128 regression setup (live Part K height 2421):
+    /// three validators, 100 stake each (quorum 201). At
+    /// round 5 the proposals X (node 2's block) and Y (node
+    /// 1's block, larger hash) split node 0's round with no
+    /// polka, so node 0's tie-break freezes X and retains
+    /// its block as the prevote fallback — the only body
+    /// copy, with no re-proposal duty (the live stall: the
+    /// bootstrap prevoted the retained winner for 100+
+    /// rounds while no proposal existed anywhere to gossip).
+    /// The nodes then drift apart under partition: node 0
+    /// and node 2 to round 240, node 1 (the restarted peer)
+    /// to round 98 — a 142-round gap, beyond ADR-127's
+    /// window. Node 0 prevotes X from its fallback at round
+    /// 240. Returns the nodes and X's hash.
+    fn catchup_2421_setup(
+        tag: &str,
+    ) -> (Vec<PathBuf>, Vec<RealNode>, Vec<SigningKey>, Hash) {
+        let (dirs, mut nodes, keys) = three_test_nodes(tag);
+        let build = |node: &RealNode, proposer: Address, pk: [u8; 32], nonce: u64| {
+            let parts = build_block_parts(&node.state, node.chain_id, 0, proposer, &pk, vec![])
+                .expect("test block parts must succeed");
+            Block {
+                header: BlockHeader {
+                    protocol_version: sicash_core::PROTOCOL_VERSION,
+                    chain_id: node.chain_id,
+                    height: 0,
+                    prev_hash: Hash::zero(),
+                    tx_root: parts.tx_root,
+                    state_root: parts.state_root,
+                    timestamp: unix_now(),
+                    proposer,
+                    proposer_pubkey: pk,
+                    nonce,
+                    target: [0xFF; 32],
+                },
+                transactions: vec![],
+            }
+        };
+        let y_block = build(&nodes[0], nodes[1].my_address, keys[1].verifying_key().to_bytes(), 0);
+        let y_hash = y_block.hash();
+        let mut x_block = build(&nodes[0], nodes[2].my_address, keys[2].verifying_key().to_bytes(), 0);
+        while x_block.hash() >= y_hash {
+            x_block.header.nonce += 1;
+        }
+        let x_hash = x_block.hash();
+        let x_prop = Proposal {
+            height: 0,
+            round: 5,
+            proposer: nodes[2].my_address,
+            block: x_block,
+            evidence: vec![],
+        };
+        let y_prop = Proposal {
+            height: 0,
+            round: 5,
+            proposer: nodes[1].my_address,
+            block: y_block,
+            evidence: vec![],
+        };
+
+        // Partition from the start: advance every node to
+        // round 5 by timeout, delivering nothing.
+        for node in nodes.iter_mut() {
+            for _ in 0..5 {
+                node.force_round_end();
+            }
+            assert_eq!(node.engine.round(), 5);
+        }
+        // Round 5 split on node 0: X accepted into the slot,
+        // Y validated as a competitor. Node 2 accepts Y.
+        let (peer_a, peer_b, peer_c) = (
+            nodes[0].my_peer_id,
+            nodes[1].my_peer_id,
+            nodes[2].my_peer_id,
+        );
+        nodes[0]
+            .handle_inbound(Inbound {
+                from: peer_c,
+                msg: WireMessage::Proposal(x_prop.clone()),
+            })
+            .expect("X delivery to node 0");
+        assert!(nodes[0].engine.has_proposal());
+        nodes[0]
+            .handle_inbound(Inbound {
+                from: peer_b,
+                msg: WireMessage::Proposal(y_prop.clone()),
+            })
+            .expect("Y delivery to node 0");
+        nodes[2]
+            .handle_inbound(Inbound {
+                from: peer_b,
+                msg: WireMessage::Proposal(y_prop),
+            })
+            .expect("Y delivery to node 2");
+        assert!(nodes[2].engine.has_proposal());
+        // Node 0 prevotes X (slot), node 2 prevotes Y (slot);
+        // outputs are dropped (partition).
+        let out_a = nodes[0].act();
+        assert!(
+            out_a.iter().any(|m| matches!(
+                m,
+                WireMessage::Vote(sv)
+                    if sv.vote.vote_type == VoteType::Prevote
+                        && sv.vote.block_hash == Some(x_hash)
+            )),
+            "node 0 prevotes X at round 5"
+        );
+        let _ = nodes[2].act();
+        // Round 5 ends on node 0 with no polka (its tally
+        // holds only its own X prevote): the tie-break
+        // freezes X (min hash of {X, Y}) and retains X's
+        // block as the prevote fallback.
+        nodes[0].force_round_end();
+        assert_eq!(nodes[0].tiebreak.winner_for(0), Some(x_hash));
+        assert_eq!(
+            nodes[0].winner_proposal.as_ref().map(|p| p.block.hash()),
+            Some(x_hash),
+            "frozen winner's block retained"
+        );
+        // Drift apart under partition: node 0 and node 2 to
+        // round 240, node 1 to round 98. Timeout outputs are
+        // dropped; the freeze on node 0 persists (it never
+        // stands down and the winner never arrives, so
+        // neither void streak advances).
+        for _ in 0..234 {
+            nodes[0].force_round_end();
+        }
+        for _ in 0..93 {
+            nodes[1].force_round_end();
+        }
+        for _ in 0..235 {
+            nodes[2].force_round_end();
+        }
+        assert_eq!(nodes[0].engine.round(), 240);
+        assert_eq!(nodes[1].engine.round(), 98);
+        assert_eq!(nodes[2].engine.round(), 240);
+        assert_eq!(nodes[0].tiebreak.winner_for(0), Some(x_hash));
+        // Node 0 prevotes X from its retained fallback at
+        // round 240 — exactly the live bootstrap's position.
+        let out_a = nodes[0].act();
+        assert!(
+            out_a.iter().any(|m| matches!(
+                m,
+                WireMessage::Vote(sv)
+                    if sv.vote.vote_type == VoteType::Prevote
+                        && sv.vote.round == 240
+                        && sv.vote.block_hash == Some(x_hash)
+            )),
+            "node 0 prevotes the retained winner at round 240"
+        );
+        let _ = peer_a;
+        (dirs, nodes, keys, x_hash)
+    }
+
+    #[test]
+    fn catch_up_bundle_realigns_restarted_peer() {
+        // ADR-128 regression (height 2421): the restarted
+        // peer (node 1, round 98) reconnects to node 0
+        // (round 240, holding X only as its retained
+        // tie-break winner). Pre-fix, the connection carried
+        // no current-height traffic — gossip is
+        // fire-and-forget, X was proposed at round 5, and
+        // node 0 has no re-proposal duty for a fallback-held
+        // block — so node 1 drifted round-by-round for
+        // minutes. With catch-up, node 1 jumps on the
+        // validated re-rounded proposal and the height
+        // finalizes within a few ticks.
+        let (dirs, mut nodes, _keys, x_hash) = catchup_2421_setup("catchup2421");
+        let peer_a = nodes[0].my_peer_id;
+
+        // Pre-connect: node 1 holds nothing and cannot see
+        // X's round-5 evidence (93 rounds behind its window
+        // floor is 34; the gap to node 0 is 142).
+        assert_eq!(nodes[1].engine.round(), 98);
+        assert!(!nodes[1].engine.has_proposal());
+        assert_eq!(nodes[1].engine.valid_value(), None);
+        assert!(!nodes[2].engine.has_proposal());
+
+        // The bundle: bounded, current height only, carrying
+        // X's original proposal, its re-rounded variant at
+        // node 0's round, and node 0's signed round-240
+        // prevote — proposals before votes.
+        let bundle = nodes[0].catch_up_messages();
+        assert!(bundle.len() <= 9, "bundle bound: {} messages", bundle.len());
+        assert!(
+            bundle.iter().any(|m| matches!(
+                m,
+                WireMessage::Proposal(p)
+                    if p.round == 5 && p.block.hash() == x_hash && p.height == 0
+            )),
+            "bundle carries X's original proposal"
+        );
+        assert!(
+            bundle.iter().any(|m| matches!(
+                m,
+                WireMessage::Proposal(p)
+                    if p.round == 240
+                        && p.block.hash() == x_hash
+                        && p.proposer == nodes[0].my_address
+            )),
+            "bundle carries X re-rounded to node 0's round"
+        );
+        assert!(
+            bundle.iter().any(|m| matches!(
+                m,
+                WireMessage::Vote(sv)
+                    if sv.vote.voter == nodes[0].my_address
+                        && sv.vote.round == 240
+                        && sv.vote.block_hash == Some(x_hash)
+            )),
+            "bundle carries node 0's own current-round prevote"
+        );
+        let last_proposal = bundle
+            .iter()
+            .rposition(|m| matches!(m, WireMessage::Proposal(_)))
+            .expect("bundle has proposals");
+        let first_vote = bundle
+            .iter()
+            .position(|m| matches!(m, WireMessage::Vote(_)))
+            .expect("bundle has votes");
+        assert!(last_proposal < first_vote, "proposals precede votes");
+
+        // Node 1 reconnects: the bundle realigns it in one
+        // delivery — jump to round 240 on the validated
+        // re-rounded proposal (the round-5 original is
+        // outside its ADR-127 window and is rejected, which
+        // is precisely the pre-ADR-128 dead end).
+        for msg in &bundle {
+            nodes[1]
+                .handle_inbound(Inbound {
+                    from: peer_a,
+                    msg: msg.clone(),
+                })
+                .expect("catch-up delivery to node 1");
+        }
+        assert_eq!(nodes[1].engine.round(), 240, "node 1 jumps on catch-up");
+        assert!(nodes[1].engine.has_proposal(), "node 1 holds X in its slot");
+        // Node 2 also reconnects to node 0 (the trio all
+        // redial the bootstrap): already at round 240, it
+        // takes X into its slot from the re-rounded variant.
+        for msg in &bundle {
+            nodes[2]
+                .handle_inbound(Inbound {
+                    from: peer_a,
+                    msg: msg.clone(),
+                })
+                .expect("catch-up delivery to node 2");
+        }
+        assert!(nodes[2].engine.has_proposal(), "node 2 holds X in its slot");
+
+        // A few ticks of ordinary gossip now finalize the
+        // height on X — no restart, no drift convergence.
+        let mut finalized = false;
+        for _ in 0..20 {
+            pump_tick(&mut nodes);
+            if nodes.iter().all(|n| n.engine.height() == 1) {
+                finalized = true;
+                break;
+            }
+        }
+        assert!(finalized, "height 0 finalizes after catch-up realignment");
+        assert_eq!(nodes[0].finalized[0].block.hash(), x_hash);
+        drop(nodes);
+        for dir in dirs {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn catch_up_tampered_bundle_never_jumps_peer() {
+        // ADR-128 safety twin: catch-up messages face the
+        // ordinary validation paths. A bundle whose proposal
+        // bodies are tampered (state root corrupted) must
+        // not jump the restarted peer, fill its slot, or
+        // draw a prevote for the block.
+        let (dirs, mut nodes, _keys, x_hash) = catchup_2421_setup("catchupbad");
+        let peer_a = nodes[0].my_peer_id;
+        let mut bundle = nodes[0].catch_up_messages();
+        for msg in bundle.iter_mut() {
+            if let WireMessage::Proposal(p) = msg {
+                p.block.header.state_root = Hash([0xEE; 32]);
+            }
+        }
+        for msg in &bundle {
+            nodes[1]
+                .handle_inbound(Inbound {
+                    from: peer_a,
+                    msg: msg.clone(),
+                })
+                .expect("tampered catch-up delivery");
+        }
+        assert_eq!(
+            nodes[1].engine.round(),
+            98,
+            "tampered catch-up proposal must not jump node 1"
+        );
+        assert!(!nodes[1].engine.has_proposal());
+        assert_eq!(nodes[1].engine.valid_value(), None);
+        // Node 1's next prevote is nil (timeout), never X.
+        let out = nodes[1].force_round_end();
+        assert!(
+            out.iter().all(|m| !matches!(
+                m,
+                WireMessage::Vote(sv) if sv.vote.block_hash == Some(x_hash)
+            )),
+            "node 1 never prevotes the tampered block"
         );
         drop(nodes);
         for dir in dirs {

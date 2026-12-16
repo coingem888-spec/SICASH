@@ -1031,6 +1031,71 @@ impl Engine {
         self.locked_block()
     }
 
+    /// Proposals this node holds for the current height that
+    /// a newly connected peer needs to realign (ADR-128
+    /// catch-up gossip): the current round's slot proposal,
+    /// plus the locally validated proposals behind the lock,
+    /// the valid value, and the prevote fallback (the frozen
+    /// tie-break winner's retained block), deduplicated by
+    /// block hash, slot first. Every returned proposal passed
+    /// full validation on this node (slot, ADR-123 cache, or
+    /// fallback — see `resolve_proposal`); a locked or
+    /// polka'd hash whose body was never validated locally
+    /// resolves to nothing and is omitted — this node cannot
+    /// hand a peer a body it does not hold. All entries are
+    /// for the current height by construction (the slot, the
+    /// cache, the fallback, the lock, and the valid value are
+    /// per-height state, cleared on height advance), so the
+    /// bundle can never leak a past height's traffic.
+    pub fn catch_up_proposals(&self) -> Vec<Proposal> {
+        let mut hashes: Vec<Hash> = Vec::new();
+        if let Some(p) = &self.proposal {
+            hashes.push(p.block.hash());
+        }
+        if let Some(locked) = &self.locked {
+            if !hashes.contains(&locked.block_hash) {
+                hashes.push(locked.block_hash);
+            }
+        }
+        if let Some((hash, _)) = self.valid_value {
+            if !hashes.contains(&hash) {
+                hashes.push(hash);
+            }
+        }
+        if let Some(p) = &self.prevote_fallback {
+            let hash = p.block.hash();
+            if !hashes.contains(&hash) {
+                hashes.push(hash);
+            }
+        }
+        hashes
+            .iter()
+            .filter_map(|h| self.resolve_proposal(*h).cloned())
+            .collect()
+    }
+
+    /// This node's own signed votes for the current round
+    /// (ADR-128 catch-up gossip): the prevote and the
+    /// precommit, when cast, byte-identical to their original
+    /// broadcasts. Only votes this node originated are ever
+    /// re-sent — re-sending peers' votes would be gossip
+    /// amplification, and a reconnecting peer reconstructs
+    /// the same tallies from the own-votes in every peer's
+    /// catch-up bundle. Past rounds' own votes are not
+    /// included: the bundle's proposals realign the peer's
+    /// round first (ADR-124 jump / ADR-127 cache), after
+    /// which current-round votes tally normally.
+    pub fn catch_up_votes(&self) -> Vec<SignedVote> {
+        let mut out = Vec::new();
+        for vote_type in [VoteType::Prevote, VoteType::Precommit] {
+            if let Some(sv) = self.held_vote(&self.my_address, self.height, self.round, vote_type)
+            {
+                out.push(sv.clone());
+            }
+        }
+        out
+    }
+
     /// Set the prevote fallback to `proposal` (Part F fix,
     /// complement): the frozen tie-break winner's block, retained
     /// by the node from an earlier round. Only called by the node
